@@ -50,10 +50,24 @@ namespace engine
 
 		int shallowDepth(int depth) { return 2 * (depth / 4) + (depth & 1); }
 
-		ProbCutFit probCutFit(int depth, int empties)
+		// Muster-Bewertung ohne eigene Kalibrierung: grobe Schaetzung (3 / 5 / 8 Steine Streuung)
+		constexpr double PATTERN_FALLBACK_SIGMA[3] = { 3.0 * pattern::SCALE, 5.0 * pattern::SCALE, 8.0 * pattern::SCALE };
+
+		ProbCutFit probCutFit(int depth, int empties, const pattern::Weights* pw)
 		{
 			const int phase = empties >= 44 ? 0 : (empties >= 32 ? 1 : 2);
-			ProbCutFit f = PROBCUT_FITS[phase][std::min(depth, 13) - PROBCUT_MIN_DEPTH];
+			const int idx = std::min(depth, 13) - PROBCUT_MIN_DEPTH;
+			ProbCutFit f = PROBCUT_FITS[phase][idx];
+			if (pw) // Werte der gelernten Bewertung haben eine andere Skala -> eigene Kalibrierung
+			{
+				if (pw->hasProbCut)
+				{
+					const pattern::ProbCutFit& p = pw->probCut[phase][idx];
+					f = { p.a, p.b, p.sigma };
+				}
+				else
+					f = { 1.0, 0.0, PATTERN_FALLBACK_SIGMA[phase] };
+			}
 			if (depth > 13)
 				f.sigma *= 1.0 + 0.1 * (depth - 13); // jenseits der Kalibrierung vorsichtiger
 			return f;
@@ -180,7 +194,7 @@ namespace engine
 		// hoher Wahrscheinlichkeit zeigt, dass die tiefe Suche ausserhalb von (alpha, beta) endet.
 		bool tryProbCut(u64 P, u64 O, int depth, int empties, int alpha, int beta, int& result)
 		{
-			const ProbCutFit f = probCutFit(depth, empties);
+			const ProbCutFit f = probCutFit(depth, empties, e.pw);
 			const int shallow = shallowDepth(depth);
 			const double margin = e.probCutConfidence * f.sigma;
 
@@ -257,7 +271,7 @@ namespace engine
 
 			nodes++;
 			if (timeUp()) return 0;
-			if (depth <= 0) return eval::evaluate(P, O);
+			if (depth <= 0) return e.pw ? e.pw->evaluate(P, O) : eval::evaluate(P, O);
 
 			const u64 mv = moves(P, O);
 			if (!mv) // passen kostet keine Tiefe; koennen beide nicht, ist das Spiel aus
@@ -430,6 +444,11 @@ namespace engine
 			res.wld = !res.exact && isProvenResult(best);
 			reportProgress(res);
 			if (res.exact || res.wld) return; // tiefer rechnen aendert nichts mehr
+			// Naechste Tiefe dauert ein Mehrfaches: ist schon ein grosser Teil der Zeit verbraucht,
+			// wuerde sie nicht fertig -> gar nicht erst anfangen (Ergebnis waere ohnehin verworfen).
+			const auto now = Clock::now();
+			if (depth > 1 && now - searchStart > (deadline - searchStart) * 2 / 5)
+				return;
 		}
 	}
 
@@ -504,7 +523,10 @@ namespace engine
 		progress = &s.onProgress;
 		probCut = s.probCut;
 		probCutConfidence = s.probCutConfidence;
+		weights = s.weights ? s.weights : (s.patternEval ? patternWeights() : nullptr);
+		pw = weights.get();
 		Result res;
+		res.pattern = pw != nullptr;
 		auto finish = [&]() {
 			res.stopped = stopRequested;
 			res.nodes = nodes;
@@ -521,6 +543,7 @@ namespace engine
 		const bool endgame = empties <= s.endgameEmpties;
 
 		// Im Endspiel nur kurz vorsortieren (10 % der Zeit), dann bis zum Ende rechnen.
+		searchStart = start;
 		deadline = start + std::chrono::milliseconds(endgame ? std::max(1, s.timeMs / 10) : s.timeMs);
 		const int maxDepth = std::min(s.maxDepth, endgame ? std::min(empties - 1, 12) : empties);
 		iterativeDeepening(P, O, rm, maxDepth, empties, res);
@@ -528,7 +551,7 @@ namespace engine
 		if (endgame && !res.exact && !stopRequested)
 		{
 			deadline = start + std::chrono::milliseconds(s.timeMs);
-			solveEndgame(P, O, rm, empties, s.maximizeMargin, res);
+			solveEndgame(P, O, rm, empties, s.maximizeMargin || empties <= s.marginEmpties, res);
 		}
 
 		if (s.noise > 0 && !res.exact && !res.wld && res.depth > 0 && !stopRequested)
@@ -539,35 +562,65 @@ namespace engine
 		return finish();
 	}
 
+	// ======================= Gelernte Bewertung =======================
+
+	namespace
+	{
+		std::mutex weightsMutex;
+		std::shared_ptr<const pattern::Weights> currentWeights;
+	}
+
+	void setPatternWeights(std::shared_ptr<const pattern::Weights> w)
+	{
+		std::lock_guard<std::mutex> lk(weightsMutex);
+		currentWeights = std::move(w);
+	}
+
+	std::shared_ptr<const pattern::Weights> patternWeights()
+	{
+		std::lock_guard<std::mutex> lk(weightsMutex);
+		return currentWeights;
+	}
+
 	// ======================= Spielstaerke-Stufen =======================
 
 	namespace
 	{
 		// Namen stehen in der GUI. selective: ProbCut + nur Sieg/Remis/Niederlage im Endspiel (schneller)
-		struct Level { int depth; int noise; int endgame; int maxSeconds; bool selective; };
+		// learned: gelernte Muster-Bewertung (ohne Gewichtsdatei automatisch die klassische).
+		// timed: maxSeconds ist die eigentliche Grenze (Tiefe = Ziel), sonst nur Notbremse.
+		struct Level { int depth; int noise; int endgame; int maxSeconds; bool selective; bool learned; bool timed; };
 
 		// Rauschen (Stufen 1-5) in Bewertungseinheiten: Ecke = 400, ein Zug Mobilitaet = 30.
 		// Stufen 8-10 entsprechen der frueheren Zeitsteuerung mit ca. 3 s / 5 s / 10 s Bedenkzeit.
 		constexpr Level LEVEL_TABLE[LEVELS] = {
-			//  Tiefe Rauschen Endspiel Notbremse(s) selektiv
-			{  1, 600,  0, 10, false },  //  1 Anfaenger
-			{  1, 300,  0, 10, false },  //  2 Leicht
-			{  2, 200,  0, 10, false },  //  3 Leicht+
-			{  3, 120,  4, 10, false },  //  4 Mittel
-			{  4,  50,  6, 10, false },  //  5 Mittel+
-			{  5,   0,  8, 10, false },  //  6 Fortgeschritten
-			{  7,   0, 10, 10, false },  //  7 Stark
-			{ 15,   0, 20, 20, false },  //  8 Meister      (~3 s alt)
-			{ 16,   0, 21, 25, false },  //  9 Grossmeister (~5 s alt)
-			{ 18,   0, 24, 40, true  },  // 10 Weltklasse: Tiefe 18 mit ProbCut in der Zeit der frueheren
-			                             //    Tiefe 17; perfektes Endspiel ab 24 statt 22 freien Feldern
+			//  Tiefe Rauschen Endspiel Zeit(s) selektiv gelernt zeitbegrenzt
+			{  1, 600,  0, 10, false, false, false },  //  1 Anfaenger
+			{  1, 300,  0, 10, false, false, false },  //  2 Leicht
+			{  2, 200,  0, 10, false, false, false },  //  3 Leicht+
+			{  3, 120,  4, 10, false, false, false },  //  4 Mittel
+			{  4,  50,  6, 10, false, false, false },  //  5 Mittel+
+			{  5,   0,  8, 10, false, false, false },  //  6 Fortgeschritten
+			{  7,   0, 10, 10, false, false, false },  //  7 Stark
+			{ 15,   0, 20, 20, false, false, false },  //  8 Meister
+			{ 21,   0, 24, 30, true,  false, true  },  //  9 Grossmeister: klassische Bewertung, so tief wie in 30 s
+			                                           //    moeglich (Ziel 21; jede Tiefe mehr kostet ~2,7x Zeit)
+			{ 21,   0, 24, 40, true,  true,  false },  // 10 Weltklasse: gelernte Muster-Bewertung (Egaroucid-Daten);
+			                                           //    ProbCut schneidet viel mehr -> Tiefe 21 meist in wenigen s
 		};
+
+		// Ab 22 freien Feldern auch die genaue Steindifferenz rechnen (PC < 1 s). Ohne das spielte eine
+		// bewiesen verlorene Stellung nur den Mittelspielzug: gegen Egaroucid im Schnitt 15 Steine mehr verloren.
+		constexpr int MARGIN_EMPTIES = 22;
 
 		const Level& levelData(int level) { return LEVEL_TABLE[std::clamp(level, 1, LEVELS) - 1]; }
 	}
 
 	Settings levelSettings(int level)
 	{
+		level = std::clamp(level, 1, LEVELS);
+		if (levelData(level).learned && !patternWeights())
+			level--; // ohne Gewichtsdatei: naechstschwaechere Stufe (klassische Bewertung)
 		const Level& l = levelData(level);
 		Settings s;
 		s.maxDepth = l.depth;
@@ -576,6 +629,9 @@ namespace engine
 		s.timeMs = l.maxSeconds * 1000;
 		s.probCut = l.selective;
 		s.maximizeMargin = !l.selective;
+		s.marginEmpties = MARGIN_EMPTIES;
+		s.patternEval = l.learned;
+		s.timeLimited = l.timed;
 		return s;
 	}
 
@@ -587,6 +643,8 @@ namespace engine
 		s.timeMs = 30000;      // laeuft, solange der Spieler nachdenkt (spaetestens 30 s)
 		s.probCut = true;      // in derselben Zeit deutlich tiefer
 		s.maximizeMargin = false;
+		s.marginEmpties = MARGIN_EMPTIES;
+		s.patternEval = true;  // gelernte Bewertung, sobald geladen
 		return s;
 	}
 }

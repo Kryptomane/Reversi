@@ -3,14 +3,22 @@
 #include "messageoverlay.h"
 #include "bluetoothlink.h"
 #include "bluetoothlobby.h"
+#ifndef Q_OS_ANDROID
+#include "trainingpanel.h"
+#include "matchpanel.h"
+#include "egaroucidplayer.h"
+#endif
 #include <QApplication>
 #include <QCloseEvent>
+#include <QFile>
+#include <QVBoxLayout>
 #include <QKeyEvent>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QTimer>
 #include <QDebug>
 #include <cstdlib>
+#include <random>
 
 ReversiGui::ReversiGui(QWidget* parent) : QWidget(parent), ui(new Ui::ReversiGui)
 {
@@ -28,6 +36,38 @@ ReversiGui::ReversiGui(QWidget* parent) : QWidget(parent), ui(new Ui::ReversiGui
 #ifndef Q_OS_ANDROID
 	resize(460, 860); // Desktop: Hochformat wie am Handy, frei skalierbar
 #endif
+#ifndef Q_OS_ANDROID
+#ifdef REVERSI_SOURCE_DIR
+	// Training der Bewertung fuer Stufe 10 (Daten und Ergebnis im Projektordner)
+	trainingPanel = new TrainingPanel(QStringLiteral(REVERSI_SOURCE_DIR), QStringLiteral(REVERSI_SOURCE_DIR "/data/reversi_eval.bin"),
+	                                  QStringLiteral(REVERSI_SOURCE_DIR "/data/training.log"), this);
+	// Match gegen Egaroucid, falls das Konsolenprogramm im Projektordner liegt
+	// PC gegen PC (andere Stufe oder Egaroucid, falls das Konsolenprogramm im Projektordner liegt)
+	const QString egaroucid = EgaroucidPlayer::findExecutable(QStringLiteral(REVERSI_SOURCE_DIR));
+	{
+		matchPanel = new MatchPanel(egaroucid, QStringLiteral(REVERSI_SOURCE_DIR "/data/matches.log"), this);
+		matchPanel->hide();
+		connect(matchPanel, &MatchPanel::startRequested, this, &ReversiGui::onMatchStart);
+		connect(matchPanel, &MatchPanel::stopRequested, this, [this]() { onMatchStop(); });
+		connect(matchPanel->player(), &EgaroucidPlayer::moveReady, this, &ReversiGui::onEgaroucidMove);
+		connect(matchPanel->player(), &EgaroucidPlayer::failed, this, [this](const QString& msg) {
+			if (mode == Mode::Match && matchPanel->isRunning())
+				onMatchStop(msg);
+		});
+	}
+	if (auto* box = qobject_cast<QVBoxLayout*>(layout()))
+	{
+		if (matchPanel)
+			box->addWidget(matchPanel);
+		box->addWidget(trainingPanel);
+	}
+	connect(trainingPanel, &TrainingPanel::weightsUpdated, this, [this]() {
+		loadPatternWeights();
+		updateLevelNames();
+	});
+#endif
+#endif
+	loadPatternWeights();
 	setupModeBox();
 	setupLevelBox();
 	ui->hintBox->setChecked(QSettings().value("hint", false).toBool());
@@ -62,6 +102,8 @@ ReversiGui::~ReversiGui()
 // Dialog mit Startoptionen; laeuft eine Partie, wird zusaetzlich darauf hingewiesen.
 void ReversiGui::requestNewGame()
 {
+	if (mode == Mode::Match) // Match: ohne Rueckfrage, Grundstellung
+		return startMatchGame();
 	QSettings settings;
 	MessageOverlay::Message m;
 	m.title = QStringLiteral("Neues Spiel");
@@ -151,6 +193,7 @@ void ReversiGui::startGame(const Game::StartOptions& start)
 	game.reset(start);
 	ai.clear();
 	clearFrames();
+	playedMoves.clear();
 	handleTurn(Game::Turn::Next);
 }
 
@@ -220,12 +263,16 @@ void ReversiGui::handleTurn(Game::Turn turn)
 		stopAnalysis();
 		showFinalEvaluation();
 		showStatus(gameOverText());
+		if (mode == Mode::Match)
+			return onMatchGameOver();
 		showGameOver();
 		return;
 	}
 	startAnalysis();
 	passInfo = turn == Game::Turn::OpponentPasses
 		? colorName(opponent(game.toMove())) + QStringLiteral(" muss passen. ") : QString();
+	if (mode == Mode::Match)
+		return continueMatch();
 
 	if (isComputer(game.toMove()))
 	{
@@ -260,15 +307,21 @@ void ReversiGui::startSearch(SearchKind kind)
 	}
 
 	engine::Settings s = hintRunning ? engine::hintSettings() : engine::levelSettings(level());
+	engine::Engine* eng = &ai;
+	if (kind == SearchKind::OpponentMove && matchPanel)
+	{
+		eng = &ai2;
+		s = engine::levelSettings(matchPanel->opponentLevel());
+	}
 	const int forPosition = positionId;
 	s.onProgress = [this, forPosition, kind](const engine::Result& r) { // laeuft im Such-Thread
 		QMetaObject::invokeMethod(this, [this, r, forPosition, kind]() { onSearchProgress(r, forPosition, kind); },
 		                          Qt::QueuedConnection);
 	};
 	const bb::u64 P = game.own(), O = game.opponentDiscs(); // Kopie: der Thread fasst die GUI-Daten nicht an
-	ai.resetStop();
-	searchThread = std::thread([this, P, O, s, forPosition, kind]() {
-		const engine::Result r = ai.search(P, O, s);
+	eng->resetStop();
+	searchThread = std::thread([this, eng, P, O, s, forPosition, kind]() {
+		const engine::Result r = eng->search(P, O, s);
 		QMetaObject::invokeMethod(this, [this, r, forPosition, kind]() { onSearchResult(r, forPosition, kind); },
 		                          Qt::QueuedConnection);
 	});
@@ -282,6 +335,9 @@ void ReversiGui::onSearchProgress(const engine::Result& r, int forPosition, Sear
 	onEvaluation(r, forPosition, game.toMove()); // beide Suchen rechnen fuer die aktuelle Stellung
 	if (kind == SearchKind::Hint)
 		offerHint(r);
+	else if (computerThinking && mode == Mode::Match)
+		showStatus(passInfo + matchName(game.toMove()) + QStringLiteral(" (") + colorName(game.toMove())
+		           + QStringLiteral(") denkt ...\nTiefe ") + QString::number(r.depth));
 	else if (computerThinking)
 		showStatus(passInfo + QStringLiteral("PC (") + colorName(computerColor) + QStringLiteral(") denkt ...\nTiefe ") + QString::number(r.depth));
 }
@@ -303,7 +359,7 @@ void ReversiGui::onSearchResult(const engine::Result& r, int forPosition, Search
 	}
 
 	// Laeuft noch die Animation des menschlichen Zugs, den PC-Zug erst danach zeigen.
-	if (const int wait = ui->board->animationRemainingMs(); wait > 0)
+	if (const int wait = moveDelay(); wait > 0)
 	{
 		QTimer::singleShot(wait + 30, this, [this, r, forPosition, kind]() { onSearchResult(r, forPosition, kind); });
 		return;
@@ -337,6 +393,8 @@ Game::Turn ReversiGui::playAndRemember(int square, bool showFrames)
 		framedFlips = framedMoves.size() == 1 ? bb::flips(game.own(), game.opponentDiscs(), 1ULL << square) : 0;
 	}
 	animateNextUpdate = true;
+	playedMoves.emplace_back(mover == Color::Black, square);
+	lastMoveClock.start();
 	return game.play(square);
 }
 
@@ -370,6 +428,7 @@ void ReversiGui::showHint(const engine::Result& r)
 void ReversiGui::stopSearch()
 {
 	ai.stop();
+	ai2.stop();
 	if (searchThread.joinable())
 		searchThread.join();
 	computerThinking = false;
@@ -416,7 +475,9 @@ void ReversiGui::onEvaluation(const engine::Result& r, int forPosition, Color si
 	if (depth <= shownEvalDepth)
 		return;
 	shownEvalDepth = depth;
-	shownEvalBlack = sideToMove == Color::Black ? r.score : -r.score;
+	// gelernte Bewertung rechnet in Steinen -> auf die Skala der Anzeige bringen
+	const int score = r.pattern && !proven ? r.score * EVAL_PER_DISC / pattern::SCALE : r.score;
+	shownEvalBlack = sideToMove == Color::Black ? score : -score;
 	shownEvalProven = proven;
 	showEvaluation(shownEvalBlack, proven);
 }
@@ -738,6 +799,8 @@ void ReversiGui::setupModeBox()
 	ui->modeBox->addItem(QStringLiteral("Mensch (2 Spieler)"), (int)Mode::TwoPlayers);
 	if (BluetoothLink::compiledIn())
 		ui->modeBox->addItem(QStringLiteral("Mensch \u00FCber Bluetooth"), (int)Mode::Bluetooth);
+	if (matchPanel)
+		ui->modeBox->addItem(QStringLiteral("PC gegen PC (zuschauen)"), (int)Mode::Match);
 	mode = QSettings().value("mode", 0).toInt() == (int)Mode::TwoPlayers ? Mode::TwoPlayers : Mode::VsComputer;
 	ui->modeBox->setCurrentIndex(ui->modeBox->findData((int)mode));
 	applyModeUi();
@@ -746,19 +809,62 @@ void ReversiGui::setupModeBox()
 
 void ReversiGui::setupLevelBox()
 {
-	static const char16_t* const names[engine::LEVELS] = {
-		u"Anf\u00E4nger", u"Leicht", u"Leicht+", u"Mittel", u"Mittel+", u"Fortgeschritten",
-		u"Stark", u"Meister", u"Gro\u00DFmeister", u"Weltklasse" };
 	for (int l = 1; l <= engine::LEVELS; l++)
-	{
-		const QString text = QString::number(l) + QStringLiteral(" \u2013 ") + QString::fromUtf16(names[l - 1])
-			+ QStringLiteral(" (Tiefe ") + QString::number(engine::levelSettings(l).maxDepth) + ")";
-		ui->levelBox->addItem(text, l);
-	}
+		ui->levelBox->addItem(QString(), l); // Text setzt updateLevelNames
+	updateLevelNames();
 	ui->levelBox->setCurrentIndex(std::clamp(QSettings().value("level", 5).toInt(), 1, engine::LEVELS) - 1);
 	connect(ui->levelBox, &QComboBox::currentIndexChanged, this, [this]() {
 		QSettings().setValue("level", level()); // gilt ab dem naechsten PC-Zug
 	});
+}
+
+void ReversiGui::updateLevelNames()
+{
+	static const char16_t* const names[engine::LEVELS] = {
+		u"Anf\u00E4nger", u"Leicht", u"Leicht+", u"Mittel", u"Mittel+", u"Fortgeschritten",
+		u"Stark", u"Meister", u"Gro\u00DFmeister", u"Weltklasse" };
+	for (int l = 1; l <= engine::LEVELS && l <= ui->levelBox->count(); l++)
+	{
+		const engine::Settings s = engine::levelSettings(l);
+		QString text = QString::number(l) + QStringLiteral(" \u2013 ") + QString::fromUtf16(names[l - 1])
+			+ (s.timeLimited ? QStringLiteral(" (bis Tiefe ") + QString::number(s.maxDepth) + QStringLiteral(", max. ")
+			                       + QString::number(s.timeMs / 1000) + QStringLiteral(" s)")
+			                 : QStringLiteral(" (Tiefe ") + QString::number(s.maxDepth) + ")");
+		ui->levelBox->setItemText(l - 1, text);
+		ui->levelBox->setItemData(l - 1, s.patternEval ? QStringLiteral("Gelernte Bewertung: ") + weightsInfo : QString(), Qt::ToolTipRole);
+	}
+}
+
+// Gelernte Gewichte suchen: Projektordner (frisch trainiert, nur Desktop), neben dem Programm, eingebaut (qrc).
+void ReversiGui::loadPatternWeights()
+{
+	QStringList candidates;
+#ifndef Q_OS_ANDROID
+#ifdef REVERSI_SOURCE_DIR
+	candidates << QStringLiteral(REVERSI_SOURCE_DIR "/data/reversi_eval.bin");
+#endif
+	candidates << QCoreApplication::applicationDirPath() + QStringLiteral("/reversi_eval.bin");
+#endif
+	candidates << QStringLiteral(":/data/reversi_eval.bin");
+	for (const QString& path : candidates)
+	{
+		QFile f(path);
+		if (!f.open(QIODevice::ReadOnly))
+			continue;
+		const QByteArray bytes = f.readAll();
+		auto w = std::make_shared<pattern::Weights>();
+		std::string err;
+		if (w->loadFromMemory(bytes.constData(), (size_t)bytes.size(), &err))
+		{
+			engine::setPatternWeights(w);
+			weightsInfo = QString::fromStdString(w->info);
+			qDebug() << "Bewertung geladen:" << path << weightsInfo;
+			return;
+		}
+		qDebug() << "Gewichtsdatei unbrauchbar:" << path << err.c_str();
+	}
+	engine::setPatternWeights(nullptr);
+	weightsInfo.clear();
 }
 
 // Wechsel zwischen PC- und Zwei-Spieler-Modus: die laufende Partie geht einfach weiter.
@@ -786,13 +892,24 @@ void ReversiGui::onModeChanged()
 
 void ReversiGui::setMode(Mode m)
 {
+	const bool wasMatch = mode == Mode::Match;
 	mode = m;
 	selectModeBox(m);
-	if (m != Mode::Bluetooth) // Bluetooth braucht beim Start eine neue Verbindung: nicht merken
+	if (m != Mode::Bluetooth && m != Mode::Match) // Bluetooth/Egaroucid nicht merken
 		QSettings().setValue("mode", (int)m);
 	applyModeUi();
 	stopSearch();
 	clearFrames();
+	if (wasMatch && matchPanel)
+	{
+		matchPanel->setRunning(false);
+		computerColor = QSettings().value("computerColor", 1).toInt() == 0 ? Color::Black : Color::White;
+	}
+	if (m == Mode::Match)
+	{
+		matchGameIndex = 0;
+		return startMatchGame(); // wartet auf "Match starten"
+	}
 	handleTurn(Game::Turn::Next);
 }
 
@@ -804,13 +921,15 @@ void ReversiGui::selectModeBox(Mode m)
 
 bool ReversiGui::hintAllowed() const
 {
-	return ui->hintBox->isChecked() && mode != Mode::Bluetooth;
+	return ui->hintBox->isChecked() && mode != Mode::Bluetooth && mode != Mode::Match;
 }
 
 void ReversiGui::applyModeUi()
 {
-	ui->levelBox->setEnabled(mode == Mode::VsComputer);
-	ui->hintBox->setEnabled(mode != Mode::Bluetooth); // Haken bleibt gemerkt, wirkt nur ohne Bluetooth
+	ui->levelBox->setEnabled(mode == Mode::VsComputer || mode == Mode::Match);
+	ui->hintBox->setEnabled(mode != Mode::Bluetooth && mode != Mode::Match); // Haken bleibt gemerkt
+	if (matchPanel)
+		matchPanel->setVisible(mode == Mode::Match);
 }
 
 int ReversiGui::level() const
@@ -831,6 +950,136 @@ void ReversiGui::onHintToggled(bool on)
 		updateHintLabel(nullptr);
 		updateView();
 	}
+}
+
+// ======================= Match gegen Egaroucid =======================
+// Beide Seiten sind Programme; man schaut zu. Reversi spielt mit der eingestellten Spielstaerke,
+// Egaroucid mit seiner Stufe. Partien kommen paarweise: gleiche Eroeffnung, Farben getauscht.
+
+void ReversiGui::startMatchGame()
+{
+	if (!matchPanel)
+		return;
+	stopSearch();
+	matchPanel->player()->cancel();
+	strongCheck = StrongMoveCheck();
+	game.reset(); // Egaroucid kennt nur die Grundstellung mit Schwarz am Zug
+	ai.clear();
+	ai2.clear();
+	clearFrames();
+	playedMoves.clear();
+	if (matchGameIndex % 2 == 0)
+	{
+		matchOpening.clear();
+		if (matchPanel->randomOpening())
+		{
+			static std::mt19937 rng{ std::random_device{}() };
+			bb::u64 P = bb::START_BLACK, O = bb::START_WHITE;
+			for (int i = 0; i < MATCH_RANDOM_PLIES; i++)
+			{
+				bb::u64 mv = bb::moves(P, O);
+				for (int k = (int)(rng() % bb::popcount(mv)); k > 0; k--)
+					mv &= mv - 1;
+				const int sq = bb::lsb(mv);
+				matchOpening.push_back(sq);
+				const bb::Position n = bb::play(P, O, 1ULL << sq);
+				P = n.P; O = n.O;
+			}
+		}
+	}
+	computerColor = matchGameIndex % 2 == 0 ? Color::Black : Color::White; // Farbe der Reversi-Engine
+	for (int sq : matchOpening)
+		playAndRemember(sq, false);
+	animateNextUpdate = false;
+	handleTurn(Game::Turn::Next);
+}
+
+void ReversiGui::continueMatch()
+{
+	const QString line = matchName(Color::Black) + QStringLiteral(" (Schwarz) gegen ") + matchName(Color::White) + QStringLiteral(" (Wei\u00DF)");
+	if (!matchPanel || !matchPanel->isRunning())
+	{
+		showStatus(passInfo + line + QStringLiteral("\n\u201EMatch starten\u201C dr\u00FCcken"));
+		return;
+	}
+	showStatus(passInfo + matchName(game.toMove()) + QStringLiteral(" (") + colorName(game.toMove()) + QStringLiteral(") denkt ..."));
+	if (isComputer(game.toMove()))
+		startSearch(SearchKind::ComputerMove);
+	else if (matchPanel->opponentLevel() > 0)
+		startSearch(SearchKind::OpponentMove);
+	else
+		matchPanel->player()->requestMove(playedMoves, game.toMove() == Color::Black, positionId);
+}
+
+void ReversiGui::onEgaroucidMove(int square, int forPosition)
+{
+	if (forPosition != positionId || mode != Mode::Match || game.isOver() || !matchPanel->isRunning())
+		return;
+	if (!game.isLegal(square))
+		return onMatchStop(QStringLiteral("Egaroucid hat einen ung\u00FCltigen Zug geschickt"));
+	if (const int wait = moveDelay(); wait > 0)
+	{
+		QTimer::singleShot(wait + 30, this, [this, square, forPosition]() { onEgaroucidMove(square, forPosition); });
+		return;
+	}
+	handleTurn(playAndRemember(square, true));
+}
+
+int ReversiGui::moveDelay() const
+{
+	int wait = ui->board->animationRemainingMs();
+	if (mode == Mode::Match && lastMoveClock.isValid())
+		wait = std::max(wait, MATCH_MOVE_MS - (int)lastMoveClock.elapsed());
+	return wait;
+}
+
+QString ReversiGui::matchName(Color c) const
+{
+	if (isComputer(c))
+		return QStringLiteral("Stufe ") + QString::number(level());
+	return matchPanel ? matchPanel->opponentName() : QString();
+}
+
+QString ReversiGui::transcript() const
+{
+	QString t;
+	for (const auto& [black, sq] : playedMoves)
+		t += QString(QLatin1Char(char('a' + sq / 8))) + QString::number(sq % 8 + 1);
+	return t;
+}
+
+void ReversiGui::onMatchGameOver()
+{
+	if (!matchPanel)
+		return;
+	matchPanel->recordGame(level(), computerColor == Color::Black, game.count(Color::Black), game.count(Color::White), transcript());
+	matchGameIndex++;
+	if (!matchPanel->isRunning())
+		return;
+	QTimer::singleShot(MATCH_PAUSE_MS, this, [this, forPosition = positionId]() {
+		if (forPosition == positionId && mode == Mode::Match && matchPanel->isRunning())
+			startMatchGame();
+	});
+}
+
+void ReversiGui::onMatchStart()
+{
+	matchPanel->setRunning(true);
+	if (game.isOver())
+		startMatchGame();
+	else
+		handleTurn(Game::Turn::Next); // laufende Partie fortsetzen
+}
+
+void ReversiGui::onMatchStop(const QString& reason)
+{
+	matchPanel->setRunning(false);
+	stopSearch();
+	computerThinking = false;
+	positionId++; // ausstehende Zuege verwerfen
+	if (!reason.isEmpty())
+		matchPanel->showError(reason);
+	showStatus(reason.isEmpty() ? QStringLiteral("Match angehalten") : reason);
 }
 
 // ======================= Anzeige =======================
@@ -860,7 +1109,7 @@ void ReversiGui::updateView()
 	ui->WhiteChipsLabel->setText(QStringLiteral("Wei\u00DF  ") + QString::number(game.count(Color::White)));
 	ui->BlackChipsLabel->setStyleSheet(scoreStyle(Color::Black));
 	ui->WhiteChipsLabel->setStyleSheet(scoreStyle(Color::White));
-	ui->undoButton->setEnabled(game.canUndo() && !undoAsked);
+	ui->undoButton->setEnabled(game.canUndo() && !undoAsked && mode != Mode::Match);
 	ui->swapButton->setVisible(mode == Mode::VsComputer);
 }
 

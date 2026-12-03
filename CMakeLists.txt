@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.19)
-project(reversi VERSION 1.1.0 LANGUAGES CXX)
+project(reversi VERSION 1.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,7 +16,23 @@ set(ENGINE_SOURCES
     src/engine.cpp
     src/evaluation.cpp
     src/game.cpp
+    src/patterneval.cpp
 )
+
+# Desktop (x86-64): AVX2/BMI2/POPCNT nutzen (Haswell 2013 und neuer), gemessen ~12 % schneller.
+# Auf sehr alten CPUs abschalten: -DREVERSI_AVX2=OFF
+option(REVERSI_AVX2 "Desktop-Build mit AVX2" ON)
+set(REVERSI_X86_DESKTOP OFF)
+if(NOT ANDROID AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|amd64")
+    set(REVERSI_X86_DESKTOP ON)
+endif()
+if(REVERSI_AVX2 AND REVERSI_X86_DESKTOP)
+    if(MSVC)
+        add_compile_options(/arch:AVX2)
+    else()
+        add_compile_options(-mavx2 -mbmi2 -mpopcnt)
+    endif()
+endif()
 
 qt_add_executable(reversi WIN32
     src/main.cpp
@@ -39,10 +55,30 @@ qt_add_executable(reversi WIN32
     include/reversigui.h
     include/transpositiontable.h
     include/ui_reversigui.h
+    include/patterneval.h
 )
 target_include_directories(reversi PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(reversi PRIVATE Qt6::Widgets Threads::Threads)
 target_compile_definitions(reversi PRIVATE APP_VERSION="${PROJECT_VERSION}")
+
+# Gelernte Bewertung (Stufe 10): data/reversi_eval.bin wird eingebaut, falls vorhanden (so kommt sie
+# auch aufs Handy). Erzeugt wird sie am Desktop per Knopf "Training starten" (Daten: Egaroucid).
+# Aendert sich der Ordner data/ (neue Datei), konfiguriert CMake beim naechsten Build automatisch neu.
+file(MAKE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/data)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/data)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/data/reversi_eval.bin)
+    qt_add_resources(reversi "eval_weights" PREFIX "/" FILES data/reversi_eval.bin)
+    message(STATUS "Gelernte Bewertung: eingebaut (data/reversi_eval.bin)")
+else()
+    message(STATUS "Gelernte Bewertung: keine (Stufe 10 spielt wie Stufe 9, bis trainiert wurde)")
+endif()
+
+if(NOT ANDROID)
+    # Training und Match gegen Egaroucid (nur Desktop): Daten, Programm und Ergebnisse liegen im Projektordner
+    target_sources(reversi PRIVATE src/trainer.cpp src/trainingpanel.cpp include/trainer.h include/trainingpanel.h
+        src/egaroucidplayer.cpp src/matchpanel.cpp include/egaroucidplayer.h include/matchpanel.h)
+    target_compile_definitions(reversi PRIVATE REVERSI_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+endif()
 
 if(TARGET Qt6::Bluetooth)
     target_link_libraries(reversi PRIVATE Qt6::Bluetooth)
@@ -83,4 +119,8 @@ if(NOT ANDROID)
         target_include_directories(${tool} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/tests)
         target_link_libraries(${tool} PRIVATE Threads::Threads)
     endforeach()
+    # Training ohne Oberflaeche: train_tool <Projektordner> <Ausgabe.bin> [Stellungen/Phase] [Kalibrier-Tiefe] [Threads]
+    add_executable(train_tool tests/train_tool.cpp src/trainer.cpp ${ENGINE_SOURCES})
+    target_include_directories(train_tool PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(train_tool PRIVATE Threads::Threads)
 endif()

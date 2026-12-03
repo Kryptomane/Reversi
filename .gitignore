@@ -42,3 +42,10 @@
 
 /build*
 */build*
+
+# Egaroucid: Trainingsdaten (Weitergabe nicht erlaubt) und Konsolenprogramm (GPL) nicht einchecken
+Egaroucid_*/
+EgaroucidConsole_*/
+data/training.log
+data/matches.log
+data/*.tmp

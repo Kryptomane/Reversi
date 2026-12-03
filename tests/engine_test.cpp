@@ -1,9 +1,11 @@
 // Tests fuer Zuggenerator, Spielablauf, Bewertung und Engine (ohne Qt). Rueckgabe 0 = alles gruen.
-//   g++ -O2 -std=c++20 -pthread -Iinclude -Itests tests/engine_test.cpp src/engine.cpp src/evaluation.cpp src/game.cpp
+//   g++ -O2 -std=c++20 -pthread -Iinclude -Itests tests/engine_test.cpp src/engine.cpp src/evaluation.cpp src/game.cpp src/patterneval.cpp
 #include "testutil.h"
 #include "evaluation.h"
 #include "game.h"
 #include <cstdio>
+#include <filesystem>
+#include <memory>
 
 using namespace testutil;
 static int failures = 0;
@@ -196,6 +198,91 @@ static void testStrength()
 	check(vsRandom >= 19 && vsGreedy >= 19, "Spielstaerke: Engine (50 ms) schlaegt Zufall und Gierig");
 }
 
+// ---------------- gelernte Muster-Bewertung ----------------
+
+// Unabhaengige Referenz: Brett ueber Koordinaten spiegeln/drehen (Symmetrie k = 0..7)
+static u64 transformRef(u64 b, int k)
+{
+	u64 r = 0;
+	for (int x = 0; x < 8; x++)
+		for (int y = 0; y < 8; y++)
+			if (b & bb::bit(x, y))
+			{
+				int nx = (k & 1) ? 7 - x : x, ny = (k & 2) ? 7 - y : y;
+				if (k & 4) std::swap(nx, ny);
+				r |= bb::bit(nx, ny);
+			}
+	return r;
+}
+
+static std::shared_ptr<pattern::Weights> randomWeights()
+{
+	auto w = std::make_shared<pattern::Weights>();
+	std::mt19937 r(99);
+	for (int p = 0; p < pattern::PHASES; p++)
+		for (int j = 0; j < pattern::WEIGHTS_PER_PHASE; j++)
+			w->phase(p)[j] = (int16_t)((int)(r() % 401) - 200);
+	return w;
+}
+
+static void testPatternSymmetry()
+{
+	auto w = randomWeights();
+	bool ok = true;
+	for (int discs = 8; discs <= 60 && ok; discs += 4)
+		for (const auto& p : samplePositions(discs, 20, 500 + discs))
+		{
+			const int v = w->evaluate(p.P, p.O);
+			for (int k = 1; k < 8; k++)
+				ok &= w->evaluate(transformRef(p.P, k), transformRef(p.O, k)) == v;
+		}
+	check(ok, "Muster-Bewertung: gleich in allen 8 Spiegelungen");
+}
+
+static void testPatternFile()
+{
+	auto w = randomWeights();
+	w->hasProbCut = true;
+	w->probCut[1][3] = { 1.1f, -2.0f, 77.0f };
+	w->info = "Test";
+	const std::string path = (std::filesystem::temp_directory_path() / "reversi_eval_test.bin").string();
+	pattern::Weights l;
+	std::string err;
+	bool ok = w->save(path, &err) && l.load(path, &err);
+	for (const auto& p : samplePositions(30, 50, 77))
+		ok &= ok && l.evaluate(p.P, p.O) == w->evaluate(p.P, p.O);
+	ok &= l.hasProbCut && l.probCut[1][3].sigma == 77.0f && l.info == "Test";
+	pattern::Weights bad;
+	ok &= !bad.loadFromMemory("XXXX", 4);
+	std::filesystem::remove(path);
+	check(ok, "Muster-Bewertung: Datei speichern/laden");
+}
+
+static void testPatternSearch()
+{
+	// Endspiel bleibt exakt, egal welche Bewertung; ohne Gewichte faellt Stufe 10 auf 9 zurueck
+	auto w = randomWeights();
+	engine::Engine e(18);
+	bool ok = true;
+	for (const auto& p : samplePositions(54, 8, 321))
+	{
+		engine::Settings s;
+		s.weights = w;
+		s.endgameEmpties = 12;
+		s.timeMs = 100000;
+		s.probCut = true;
+		const engine::Result r = e.search(p.P, p.O, s);
+		ok &= r.exact && r.score == bruteForce(p.P, p.O, false) && r.pattern;
+	}
+	engine::setPatternWeights(nullptr);
+	const engine::Settings fallback = engine::levelSettings(10);
+	ok &= !fallback.patternEval && fallback.maxDepth == engine::levelSettings(9).maxDepth;
+	engine::setPatternWeights(w);
+	ok &= engine::levelSettings(10).patternEval;
+	engine::setPatternWeights(nullptr);
+	check(ok, "Muster-Bewertung: Endspiel exakt, Stufe 10 ohne Gewichte = 9");
+}
+
 int main()
 {
 	testPerft();
@@ -208,6 +295,9 @@ int main()
 	testProgressAndStop();
 	testProbCut();
 	testStrength();
+	testPatternSymmetry();
+	testPatternFile();
+	testPatternSearch();
 	printf(failures ? "\n%d Test(s) fehlgeschlagen\n" : "\nAlle Tests gruen\n", failures);
 	return failures ? 1 : 0;
 }

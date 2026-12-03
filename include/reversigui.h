@@ -16,6 +16,8 @@ class QLabel;
 class MessageOverlay;
 class BluetoothLink;
 class BluetoothLobby;
+class TrainingPanel;
+class MatchPanel;
 
 class ReversiGui : public QWidget
 {
@@ -30,15 +32,19 @@ protected:
 	void closeEvent(QCloseEvent* e) override;
 
 private:
-	enum class Mode { VsComputer, TwoPlayers, Bluetooth };
-	enum class SearchKind { ComputerMove, Hint };
+	enum class Mode { VsComputer, TwoPlayers, Bluetooth, Match }; // Match: PC gegen PC oder Egaroucid, nur Desktop, zuschauen
+	enum class SearchKind { ComputerMove, Hint, OpponentMove }; // OpponentMove: Gegner-Stufe im Match PC gegen PC
 
 	static constexpr int HINT_DELAY_MS = 1000;
 	static constexpr int EVAL_EQUAL_BAND = 80;  // |Bewertung| darunter gilt als ausgeglichen ("=")
 	static constexpr int EVAL_FULL_SCALE = 1500; // ab hier ist das Vergleichszeichen maximal gross (~4 Ecken)
+	static constexpr int EVAL_PER_DISC = 75;     // gelernte Bewertung (Steine) -> Skala der klassischen Bewertung
 	static constexpr int STRONG_MOVE_GAIN = 150; // so viel muss sich die Gewinnchance des Ziehenden verbessern
 	static constexpr int STRONG_MOVE_MIN_DEPTH = 4; // flachere Bewertungen sind zu ungenau
 	static constexpr int STRONG_MOVE_SHOW_MS = 2500;
+	static constexpr int MATCH_MOVE_MS = 700;     // Match gegen Egaroucid: jeder Zug bleibt mind. so lange stehen
+	static constexpr int MATCH_PAUSE_MS = 3000;   // Pause zwischen zwei Partien einer Serie
+	static constexpr int MATCH_RANDOM_PLIES = 4;  // Zufallseroeffnung
 
 	// Ablauf
 	void requestNewGame();                     // Dialog: Startstellung tauschen, Weiss beginnt
@@ -64,6 +70,17 @@ private:
 	bool remoteToMove() const { return mode == Mode::Bluetooth && !game.isOver() && game.toMove() != myColor; }
 	int moveStamp() const { return game.count(Color::Black) + game.count(Color::White); } // steigt mit jedem Zug
 	QString peerName() const;
+
+	// Match Reversi gegen Egaroucid (Desktop)
+	void startMatchGame();                     // Grundstellung (+ Zufallseroeffnung), Farben je Partie im Wechsel
+	void continueMatch();                      // naechsten Zug anfordern (Reversi-Engine oder Egaroucid)
+	void onEgaroucidMove(int square, int forPosition);
+	void onMatchGameOver();
+	void onMatchStart();
+	void onMatchStop(const QString& reason = QString());
+	QString transcript() const;
+	QString matchName(Color c) const;          // "Stufe 10", "Stufe 9" oder "Egaroucid 11"
+	int moveDelay() const;                     // Wartezeit, bis der naechste Zug gezeigt werden darf
 
 	// Engine im Hintergrund
 	void startSearch(SearchKind kind);
@@ -93,6 +110,8 @@ private:
 	// Einstellungen
 	void setupModeBox();
 	void setupLevelBox();
+	void updateLevelNames();                   // "(Tiefe N)" haengt an der geladenen Bewertung
+	void loadPatternWeights();                 // gelernte Bewertung fuer Stufe 10 und den Tipp
 	void onModeChanged();
 	void setMode(Mode m);
 	void selectModeBox(Mode m);                // Auswahl anzeigen, ohne onModeChanged auszuloesen
@@ -114,16 +133,18 @@ private:
 	void quit();
 	bool gameInProgress() const { return game.canUndo() && !game.isOver(); }
 
-	bool isComputer(Color c) const { return mode == Mode::VsComputer && c == computerColor; }
+	bool isComputer(Color c) const { return (mode == Mode::VsComputer || mode == Mode::Match) && c == computerColor; }
 	bool humanToMove() const
 	{
-		return !game.isOver() && !computerThinking && !isComputer(game.toMove()) && !remoteToMove() && !undoAsked;
+		return !game.isOver() && !computerThinking && !isComputer(game.toMove()) && !remoteToMove() && !undoAsked
+		    && mode != Mode::Match;
 	}
 
 	Ui::ReversiGui* ui;
 	MessageOverlay* overlay;
 	Game game;
 	engine::Engine ai;
+	engine::Engine ai2;            // Gegner im Match PC gegen PC (eigene Tabelle: andere Bewertung)
 	std::thread searchThread;
 	engine::Engine analyzer{ 18 };  // nur fuer die Bewertungsanzeige
 	std::thread analysisThread;
@@ -159,6 +180,14 @@ private:
 	// Bluetooth
 	BluetoothLink* link;
 	BluetoothLobby* lobby;
+
+	TrainingPanel* trainingPanel = nullptr; // nur Desktop
+	MatchPanel* matchPanel = nullptr;       // nur Desktop, wenn Egaroucid im Projektordner liegt
+	std::vector<std::pair<bool, int>> playedMoves; // (Schwarz?, Feld) seit der Grundstellung (fuer Egaroucid)
+	std::vector<int> matchOpening;          // Zufallseroeffnung des aktuellen Partienpaars
+	int matchGameIndex = 0;                 // gerade = neue Eroeffnung, Reversi Schwarz; ungerade = Farben getauscht
+	QElapsedTimer lastMoveClock;
+	QString weightsInfo;           // Beschreibung der geladenen Gewichte (leer = keine)
 	Color myColor = Color::Black;  // eigene Farbe in der Bluetooth-Partie
 	bool undoAsked = false;        // Rueckfrage "Zug zuruecknehmen" laeuft -> eigene Zuege gesperrt
 	bool newGameAsked = false;     // Rueckfrage "Neues Spiel" laeuft

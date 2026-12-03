@@ -28,8 +28,9 @@ eingeschlossen sind, dreht diese um. Am Ende gewinnt, wer mehr Steine seiner Far
 | Brett | Bitboards (zwei 64-Bit-Zahlen), Zuggenerator per Bit-Shifts |
 | Suche | Negamax mit Alpha-Beta (PVS), iterative Vertiefung, lock-freie Transpositionstabelle |
 | Selektive Suche | ProbCut – kalibriert an über 800 Stellungen, bei gleicher Rechenzeit ca. 61 % Siege gegen die Suche ohne |
-| Endspiel | perfektes Spiel bis zum Ende (Stufe 10 ab 24 freien Feldern), Stabilitäts-Schnitt, „fastest first“-Sortierung |
-| Bewertung | Mobilität, Frontsteine, Ecken, X-/C-Felder, stabile Steine, Steinzahl im Endspiel |
+| Endspiel | perfektes Spiel bis zum Ende (Stufen 9 und 10 ab 24 freien Feldern), Stabilitäts-Schnitt, „fastest first“-Sortierung |
+| Bewertung | Stufen 1–9: Mobilität, Frontsteine, Ecken, X-/C-Felder, stabile Steine, Steinzahl im Endspiel |
+| Gelernte Bewertung | Stufe 10 und Zugvorschlag: Muster-Tabellen (Ecken, Ränder, Linien, Diagonalen in allen 8 Spiegelungen, 30 Spielphasen), gelernt aus den Trainingsdaten von [Egaroucid](https://www.egaroucid.nyanyan.dev/) – gewann im Test bei gleicher Rechenzeit 15 von 16 Partien gegen die klassische |
 | Parallel | alle Prozessorkerne: Lazy SMP und Aufteilung der Wurzelzüge |
 
 ### Spielstärken
@@ -40,8 +41,8 @@ eingeschlossen sind, dreht diese um. Am Ende gewinnt, wer mehr Steine seiner Far
 | 6 Fortgeschritten | 5 | 8 |
 | 7 Stark | 7 | 10 |
 | 8 Meister | 15 | 20 |
-| 9 Großmeister | 16 | 21 |
-| 10 Weltklasse | 18 + ProbCut | 24 |
+| 9 Großmeister | so tief wie in 30 s möglich (Ziel 21) + ProbCut | 24 |
+| 10 Weltklasse | 21 + ProbCut, gelernte Bewertung | 24 |
 
 ## Bauen
 
@@ -54,11 +55,22 @@ das Modul **Qt Connectivity** (Qt Bluetooth) – fehlt es, wird ohne Bluetooth g
 einrichten. Für eine installierbare APK im Schritt *Build Android APK* einen Keystore wählen und *Paket signieren*
 aktivieren. Mindestversion ist Android 9. Version und Android-Versionscode kommen aus `project(... VERSION x.y.z)`.
 
+**Gelernte Bewertung (Stufe 10):** Trainingsdaten von Egaroucid herunterladen und in den Projektordner entpacken
+(Ordner `Egaroucid_*`, werden nicht eingecheckt – Weitergabe ist nicht erlaubt). In der Desktop-Version
+*Training starten* drücken: dauert wenige Minuten, Protokoll in `data/training.log`, Ergebnis `data/reversi_eval.bin`.
+Die Datei wird beim nächsten Build eingebaut und kommt so auch aufs Handy. Ohne Datei spielt Stufe 10 wie Stufe 9.
+
+**PC gegen PC (Desktop):** unter *Gegner* **PC gegen PC (zuschauen)**: der PC spielt mit der eingestellten Spielstärke
+gegen eine andere Stufe oder gegen Egaroucid – dafür *Egaroucid for Console* (GPL-3.0, nicht im Repository) in einen
+Ordner `Egaroucid_*` im Projektordner entpacken (Stufe, Eröffnungsbuch wählbar). Zufallseröffnung abschaltbar, Partien
+paarweise mit getauschten Farben, Zwischenstand der Serie unten, jede Partie mit Zugfolge in `data/matches.log`.
+
 **Tests** (nur Desktop, ohne Qt):
 
 ```
 engine_test   # Perft, Spielablauf, Zug zurück, Endspiel gegen Brute-Force, Stufen, ProbCut, Spielstärke
 benchmark     # Rechenzeit + Prüfsumme (bleibt bei reinen Geschwindigkeits-Optimierungen gleich)
+train_tool    # Training ohne Oberfläche: train_tool <Projektordner> data/reversi_eval.bin
 ```
 
 ## Aufbau
@@ -66,7 +78,12 @@ benchmark     # Rechenzeit + Prüfsumme (bleibt bei reinen Geschwindigkeits-Opti
 ```
 include/  src/
   bitboard.h            Bitboards, Zuggenerator
-  evaluation.*          Stellungsbewertung
+  evaluation.*          klassische Stellungsbewertung
+  patterneval.*         gelernte Muster-Bewertung, Gewichtsdatei
+  trainer.*             Training aus den Egaroucid-Daten, ProbCut-Kalibrierung
+  trainingpanel.*       Knopf „Training starten/stoppen“ (Desktop)
+  egaroucidplayer.*     Egaroucid als Gegner über GTP (Desktop)
+  matchpanel.*          Match-Steuerung und Zwischenstand (Desktop)
   transpositiontable.h  Transpositionstabelle
   engine.*              Suche, ProbCut, Endspiel, Spielstärken
   game.*                Spielstand, Passen, Zug zurück
@@ -78,6 +95,8 @@ tests/                  engine_test, benchmark
 ```
 
 ## Changelog
+
+- **1.2.0** – Neue Stufe 10 mit gelernter Bewertung (Egaroucid-Trainingsdaten), Tiefe 21; die bisherige Stufe 10 ist jetzt Stufe 9. Training per Knopf am Desktop mit eigenem Log. Matches gegen Egaroucid zum Zuschauen. Desktop-Build mit AVX2 (~12 % schneller).
 
 - **1.0.9** – Eigene, gut sichtbare Checkboxen; neue Statuszeile mit Spielerfarben und Gewinnchance.
 - **1.0.8** – ProbCut und doppelt so schnelles Endspiel: Stufe 10 rechnet Tiefe 18, perfekt ab 24 Feldern; Dialog „Neues Spiel“ mit Startoptionen; nummerierte Zugserien.
@@ -92,3 +111,5 @@ tests/                  engine_test, benchmark
 ---
 
 © Silas Maile
+
+Die gelernte Bewertung wurde mit den Self-Play-Daten von Egaroucid (Takuto Yamana) trainiert: https://github.com/Nyanyan/Egaroucid

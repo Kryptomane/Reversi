@@ -1,0 +1,44 @@
+#pragma once
+// Training der Muster-Bewertung aus den Egaroucid-Trainingsdaten. Keine Abhaengigkeit von Qt.
+//
+// Datenquellen (unterhalb von dataRoot, alle Ordner "Egaroucid*", erkannt am Inhalt der .txt-Dateien):
+//  - Stellung + Wert:  "-XO-...(64 Zeichen) 4"  (X = am Zug, Wert = Endergebnis aus Sicht von X)
+//  - Partien:          "f5d6c3..."  im Ordner <N>/ (die ersten N Zuege sind zufaellig -> uebersprungen),
+//                      Wert = Endergebnis der Partie (Ordner ohne Zahl, z. B. Egaroucid_Transcript: 20 uebersprungen)
+// Je Spielphase werden bis zu positionsPerPhase Stellungen genommen, die Gewichte per Adam gelernt
+// (2 % der Daten zur Kontrolle zurueckgehalten), danach ProbCut fuer die neue Bewertung kalibriert.
+
+#include "patterneval.h"
+#include <atomic>
+#include <functional>
+#include <string>
+
+namespace trainer
+{
+	struct Options
+	{
+		std::string dataRoot;            // Ordner mit den Egaroucid_Train_Data*-Ordnern
+		std::string outputPath;          // Ziel der Gewichtsdatei
+		int positionsPerPhase = 2000000; // je Phase (2 Steine); ~25 Byte RAM je Stellung (2 Mio -> ~1,5 GB)
+		int maxEpochs = 40;              // Durchlaeufe je Phase (bricht frueher ab, wenn nichts mehr besser wird)
+		double learningRate = 0.02;      // Adam-Schrittweite in Steinen
+		int threads = 0;                 // 0 = alle Kerne
+		int calibrationDepth = 13;       // ProbCut-Kalibrierung bis zu dieser Tiefe (0 = keine)
+		int calibrationPositions = 300;
+		int maxFilesPerSource = 0;       // nur fuer Tests: hoechstens so viele Dateien je Quelle/Ordner (0 = alle)
+		std::function<void(const std::string&)> log;                     // eine Zeile (Trainings-Thread!)
+		std::function<void(double, const std::string&)> progress;        // Anteil 0..1 + Kurztext
+		const std::atomic<bool>* stop = nullptr;                         // true = abbrechen
+	};
+
+	struct Report
+	{
+		bool ok = false;
+		std::string message;
+		long long positions = 0;
+		double validationMae = 0; // mittlerer Fehler in Steinen (Kontrolldaten, alle Phasen)
+		double seconds = 0;
+	};
+
+	Report run(const Options& o);
+}

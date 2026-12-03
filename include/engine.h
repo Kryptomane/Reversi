@@ -4,9 +4,11 @@
 
 #include "bitboard.h"
 #include "transpositiontable.h"
+#include "patterneval.h"
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <memory>
 
 namespace engine
 {
@@ -25,10 +27,14 @@ namespace engine
 		int maxDepth = 60;       // Suchtiefe in Halbzuegen
 		int endgameEmpties = 20; // ab so wenigen freien Feldern bis zum Spielende rechnen
 		bool maximizeMargin = true; // nach bewiesenem Sieg auch die hoechste Steindifferenz suchen (langsam)
+		int marginEmpties = 0;      // ab so wenigen freien Feldern trotzdem genau rechnen (billig, spart Steine)
 		int threads = 0;         // 0 = alle Kerne
 		int noise = 0;           // >0: Zufallsrauschen +-noise auf die Zugbewertung (schwache Stufen)
 		bool probCut = false;    // selektive Suche: unwahrscheinliche Zweige per flacher Vorhersage abschneiden
 		double probCutConfidence = 1.5; // Sicherheitsabstand in Standardabweichungen (groesser = vorsichtiger)
+		bool patternEval = false; // gelernte Muster-Bewertung nutzen (falls geladen, sonst klassische)
+		std::shared_ptr<const pattern::Weights> weights; // optional: genau diese Gewichte (Training/Tests)
+		bool timeLimited = false; // Stufe rechnet "so tief wie die Zeit erlaubt" (maxDepth ist nur das Ziel)
 		std::function<void(const Result&)> onProgress; // optional: nach jeder fertigen Iteration (Such-Thread!)
 	};
 
@@ -41,6 +47,10 @@ namespace engine
 	// Verbesserung ueber onProgress -> nach kurzer Zeit deutlich staerker als jede Stufe.
 	Settings hintSettings();
 
+	// Gelernte Bewertung fuer alle Suchen mit patternEval (threadsicher austauschbar, nullptr = keine).
+	void setPatternWeights(std::shared_ptr<const pattern::Weights> w);
+	std::shared_ptr<const pattern::Weights> patternWeights();
+
 	struct Result
 	{
 		int move = -1;        // Feldindex x*8+y, -1 = kein Zug (passen)
@@ -49,6 +59,7 @@ namespace engine
 		bool exact = false;   // bis zum Spielende gerechnet (score = +-(WIN + Differenz) bzw. 0)
 		bool wld = false;     // nur Sieg/Remis/Niederlage bewiesen
 		bool stopped = false; // per stop() abgebrochen
+		bool pattern = false; // score in Einheiten der Muster-Bewertung (pattern::SCALE je Stein)
 		long long nodes = 0;
 		double seconds = 0;
 	};
@@ -92,7 +103,10 @@ namespace engine
 		std::atomic<long long> nodes{ 0 };
 		bool probCut = false;
 		double probCutConfidence = 1.5;
+		std::shared_ptr<const pattern::Weights> weights; // waehrend einer Suche festgehalten
+		const pattern::Weights* pw = nullptr;
 		Clock::time_point deadline;
+		Clock::time_point searchStart;
 		const std::function<void(const Result&)>* progress = nullptr;
 	};
 }
