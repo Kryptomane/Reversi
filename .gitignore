@@ -48,4 +48,5 @@ Egaroucid_*/
 EgaroucidConsole_*/
 data/training.log
 data/matches.log
+data/matches.jsonl
 data/*.tmp

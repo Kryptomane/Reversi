@@ -1,17 +1,19 @@
 #include "matchpanel.h"
 #include "egaroucidplayer.h"
-#include <QCheckBox>
 #include <QComboBox>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QHBoxLayout>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QPushButton>
 #include <QSettings>
 #include <QTextStream>
 #include <QVBoxLayout>
+#include <algorithm>
 
 MatchPanel::MatchPanel(const QString& executable, const QString& log, QWidget* parent)
 	: QWidget(parent), logPath(log)
@@ -19,37 +21,25 @@ MatchPanel::MatchPanel(const QString& executable, const QString& log, QWidget* p
 	eg = new EgaroucidPlayer(this);
 	eg->setExecutable(executable);
 
+	egaroucidAvailable = !executable.isEmpty();
 	QVBoxLayout* box = new QVBoxLayout(this);
 	box->setContentsMargins(0, 0, 0, 0);
+	// Zeile 1: Gegner (Egaroucid oder die eigene Engine SpeedyPower) und seine Stufe
 	QHBoxLayout* row0 = new QHBoxLayout();
 	QLabel* opponentLabel = new QLabel(QStringLiteral("Gegner des PCs:"), this);
 	opponentBox = new QComboBox(this);
-	if (!executable.isEmpty())
+	if (egaroucidAvailable)
 		opponentBox->addItem(QStringLiteral("Egaroucid"), 0);
-	for (int l = 10; l >= 1; l--)
-		opponentBox->addItem(QStringLiteral("Reversi Stufe ") + QString::number(l), l);
+	opponentBox->addItem(QStringLiteral("SpeedyPower"), 1);
 	opponentBox->setToolTip(QStringLiteral("Der PC spielt mit der Spielst\u00E4rke oben gegen diesen Gegner"));
-	row0->addWidget(opponentLabel);
-	row0->addWidget(opponentBox, 1);
-	box->addLayout(row0);
-
-	QHBoxLayout* row1 = new QHBoxLayout();
-	QLabel* label = new QLabel(QStringLiteral("Egaroucid-Stufe:"), this);
+	QLabel* levelLabel = new QLabel(QStringLiteral("Stufe:"), this);
 	levelBox = new QComboBox(this);
-	for (int l = 1; l <= 30; l++)
-		levelBox->addItem(QString::number(l), l);
-	for (int l : { 35, 40, 50, 60 })
-		levelBox->addItem(QString::number(l), l);
-	levelBox->setToolTip(QStringLiteral("Stufe von Egaroucid (Suchtiefe im Mittelspiel, h\u00F6her = st\u00E4rker und langsamer)"));
-	bookBox = new QCheckBox(QStringLiteral("Buch"), this);
-	bookBox->setToolTip(QStringLiteral("Egaroucid spielt die Er\u00F6ffnung aus seinem Er\u00F6ffnungsbuch"));
-	randomBox = new QCheckBox(QStringLiteral("Zufallser\u00F6ffnung"), this);
-	randomBox->setToolTip(QStringLiteral("Die ersten 4 Z\u00FCge zuf\u00E4llig; jede Er\u00F6ffnung wird zweimal mit getauschten Farben gespielt"));
-	row1->addWidget(label);
-	row1->addWidget(levelBox);
-	row1->addWidget(bookBox);
-	row1->addWidget(randomBox, 1);
-	box->addLayout(row1);
+	row0->addWidget(opponentLabel);
+	row0->addWidget(opponentBox, 2);
+	row0->addSpacing(8);
+	row0->addWidget(levelLabel);
+	row0->addWidget(levelBox, 1);
+	box->addLayout(row0);
 
 	QHBoxLayout* row2 = new QHBoxLayout();
 	button = new QPushButton(QStringLiteral("Match starten"), this);
@@ -64,59 +54,92 @@ MatchPanel::MatchPanel(const QString& executable, const QString& log, QWidget* p
 	box->addLayout(row2);
 
 	QSettings s;
-	opponentBox->setCurrentIndex(std::max(0, opponentBox->findData(s.value("matchOpponent", executable.isEmpty() ? 9 : 0).toInt())));
-	levelBox->setCurrentIndex(std::max(0, levelBox->findData(s.value("egLevel", 11).toInt())));
-	bookBox->setChecked(s.value("egBook", true).toBool());
-	randomBox->setChecked(s.value("egRandom", true).toBool());
-	eg->setLevel(egaroucidLevel());
-	eg->setBook(bookBox->isChecked());
+	egLevel = s.value("egLevel", 11).toInt();
+	speedyLevel = std::clamp(s.value("speedyLevel", 9).toInt(), 1, 10);
+	opponentBox->setCurrentIndex(std::max(0, opponentBox->findData(s.value("matchOpponentType", egaroucidAvailable ? 0 : 1).toInt())));
+	fillLevels();
+	eg->setLevel(egLevel);
+	eg->setBook(true); // Egaroucid immer mit Eroeffnungsbuch (volle Staerke)
 
 	connect(levelBox, &QComboBox::currentIndexChanged, this, [this]() {
-		QSettings().setValue("egLevel", egaroucidLevel());
-		eg->setLevel(egaroucidLevel()); // gilt ab dem naechsten Zug von Egaroucid
-	});
-	connect(bookBox, &QCheckBox::toggled, this, [this](bool on) {
-		QSettings().setValue("egBook", on);
-		eg->setBook(on);
+		if (filling) return;
+		const int l = levelBox->currentData().toInt();
+		if (isEgaroucid())
+		{
+			egLevel = l;
+			QSettings().setValue("egLevel", l);
+			eg->setLevel(l); // gilt ab dem naechsten Zug von Egaroucid
+		}
+		else
+		{
+			speedyLevel = l;
+			QSettings().setValue("speedyLevel", l);
+		}
+		emit opponentChanged();
 	});
 	connect(opponentBox, &QComboBox::currentIndexChanged, this, [this]() {
-		QSettings().setValue("matchOpponent", opponentLevel());
-		updateEnabled();
+		QSettings().setValue("matchOpponentType", opponentBox->currentData().toInt());
+		fillLevels();
+		emit opponentChanged();
 	});
-	connect(randomBox, &QCheckBox::toggled, this, [](bool on) { QSettings().setValue("egRandom", on); });
 	connect(button, &QPushButton::clicked, this, [this]() {
 		if (running) emit stopRequested(); else emit startRequested();
 	});
-	updateEnabled();
 	updateResult();
 }
 
-void MatchPanel::updateEnabled()
+// Stufenliste passend zum Gegner: Egaroucid 1-30 und 35-60, SpeedyPower 1-10 (jeweils zuletzt gewaehlte)
+void MatchPanel::fillLevels()
 {
-	const bool eg = opponentLevel() == 0;
-	levelBox->setEnabled(eg);
-	bookBox->setEnabled(eg);
+	filling = true;
+	levelBox->clear();
+	if (isEgaroucid())
+	{
+		for (int l = 1; l <= 30; l++)
+			levelBox->addItem(QString::number(l), l);
+		for (int l : { 35, 40, 50, 60 })
+			levelBox->addItem(QString::number(l), l);
+		levelBox->setToolTip(QStringLiteral("Stufe von Egaroucid (Suchtiefe im Mittelspiel, h\u00F6her = st\u00E4rker und langsamer)"));
+	}
+	else
+	{
+		for (int l = 1; l <= 10; l++)
+			levelBox->addItem(QString::number(l), l);
+		levelBox->setToolTip(QStringLiteral("Spielst\u00E4rke von SpeedyPower (wie oben)"));
+	}
+	levelBox->setCurrentIndex(std::max(0, levelBox->findData(isEgaroucid() ? egLevel : speedyLevel)));
+	filling = false;
+}
+
+bool MatchPanel::isEgaroucid() const
+{
+	return opponentBox->currentData().toInt() == 0;
 }
 
 int MatchPanel::opponentLevel() const
 {
-	return opponentBox->currentData().toInt();
+	return isEgaroucid() ? 0 : speedyLevel;
 }
 
 QString MatchPanel::opponentName() const
 {
-	return opponentLevel() == 0 ? QStringLiteral("Egaroucid ") + QString::number(egaroucidLevel())
-	                            : QStringLiteral("Stufe ") + QString::number(opponentLevel());
+	return isEgaroucid() ? QStringLiteral("Egaroucid ") + QString::number(egLevel)
+	                     : QStringLiteral("SpeedyPower ") + QString::number(speedyLevel);
+}
+
+QString MatchPanel::opponentShortName() const
+{
+	return isEgaroucid() ? QStringLiteral("Ega ") + QString::number(egLevel) : QStringLiteral("SP ") + QString::number(speedyLevel);
 }
 
 int MatchPanel::egaroucidLevel() const
 {
-	return levelBox->currentData().toInt();
+	return egLevel;
 }
 
 bool MatchPanel::randomOpening() const
 {
-	return randomBox->isChecked();
+	return true; // immer: ohne Zufall wiederholen zwei Programme dieselbe Partie
 }
 
 void MatchPanel::setRunning(bool on)
@@ -140,10 +163,11 @@ void MatchPanel::updateResult()
 	                    .arg(QString::asprintf("%+.1f", (double)discSum / games)));
 }
 
-void MatchPanel::recordGame(int reversiLevel, bool reversiBlack, int black, int white, const QString& transcript)
+void MatchPanel::recordGame(int reversiLevel, bool reversiBlack, int black, int white, const QString& transcript,
+                            const QJsonArray& moves, int randomPlies)
 {
 	const QString nameA = QStringLiteral("Stufe ") + QString::number(reversiLevel);
-	const QString nameB = opponentName() + (opponentLevel() == 0 && bookBox->isChecked() ? QStringLiteral(" mit Buch") : QString());
+	const QString nameB = opponentName() + (opponentLevel() == 0 ? QStringLiteral(" mit Buch") : QString());
 	const QString key = nameA + QStringLiteral("/") + nameB;
 	if (key != seriesKey) // andere Stufen: neue Serie
 	{
@@ -163,6 +187,27 @@ void MatchPanel::recordGame(int reversiLevel, bool reversiBlack, int black, int 
 	writeLog(QStringLiteral("%1 (%2) gegen %3: %4:%5 -> %1 %6 | %7")
 	             .arg(nameA).arg(reversiBlack ? QStringLiteral("Schwarz") : QStringLiteral("Weiss"))
 	             .arg(nameB).arg(black).arg(white).arg(QString::asprintf("%+d", diff)).arg(transcript));
+
+	// Maschinenlesbar: eine Zeile JSON je Partie
+	QJsonObject a, b, g;
+	a[QStringLiteral("stufe")] = reversiLevel;
+	a[QStringLiteral("farbe")] = reversiBlack ? QStringLiteral("S") : QStringLiteral("W");
+	b[QStringLiteral("name")] = nameB;
+	b[QStringLiteral("egaroucid")] = opponentLevel() == 0;
+	b[QStringLiteral("stufe")] = opponentLevel() == 0 ? egaroucidLevel() : opponentLevel();
+	b[QStringLiteral("buch")] = opponentLevel() == 0;
+	g[QStringLiteral("zeit")] = QDateTime::currentDateTime().toString(Qt::ISODate);
+	g[QStringLiteral("version")] = QStringLiteral(APP_VERSION);
+	g[QStringLiteral("a")] = a;
+	g[QStringLiteral("b")] = b;
+	g[QStringLiteral("zufallszuege")] = randomPlies;
+	g[QStringLiteral("schwarz")] = black;
+	g[QStringLiteral("weiss")] = white;
+	g[QStringLiteral("diff_a")] = diff;
+	g[QStringLiteral("zuege")] = moves;
+	QFile f(QFileInfo(logPath).absolutePath() + QStringLiteral("/matches.jsonl"));
+	if (f.open(QIODevice::Append))
+		f.write(QJsonDocument(g).toJson(QJsonDocument::Compact) + "\n");
 }
 
 void MatchPanel::showError(const QString& message)

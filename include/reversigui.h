@@ -6,6 +6,8 @@
 
 #include <QWidget>
 #include <QElapsedTimer>
+#include <QJsonObject>
+#include <QJsonArray>
 #include <thread>
 #include "engine.h"
 #include "game.h"
@@ -79,6 +81,7 @@ private:
 	void onMatchStart();
 	void onMatchStop(const QString& reason = QString());
 	QString transcript() const;
+	QJsonArray movesJson() const;             // Zugliste mit Suchdaten je Zug (fuer das Match-Log)
 	QString matchName(Color c) const;          // "Stufe 10", "Stufe 9" oder "Egaroucid 11"
 	int moveDelay() const;                     // Wartezeit, bis der naechste Zug gezeigt werden darf
 
@@ -125,6 +128,7 @@ private:
 	void updateHintLabel(const engine::Result* r);
 	void showStatus(const QString& text);
 	static QString colorName(Color c);
+	QString playerTag(Color c) const;          // "PC", "Du", "Hu", "H1", "SP 10", "Ega 14"
 	QString yourTurnText() const;
 	QString gameOverText() const;
 
@@ -184,6 +188,8 @@ private:
 	TrainingPanel* trainingPanel = nullptr; // nur Desktop
 	MatchPanel* matchPanel = nullptr;       // nur Desktop, wenn Egaroucid im Projektordner liegt
 	std::vector<std::pair<bool, int>> playedMoves; // (Schwarz?, Feld) seit der Grundstellung (fuer Egaroucid)
+	std::vector<QJsonObject> moveInfo;      // je Zug in playedMoves: wer, Tiefe, Wert, Zeit, Buch ...
+	QJsonObject pendingMoveInfo;            // Angaben zum naechsten Zug (setzt playAndRemember ab)
 	std::vector<int> matchOpening;          // Zufallseroeffnung des aktuellen Partienpaars
 	int matchGameIndex = 0;                 // gerade = neue Eroeffnung, Reversi Schwarz; ungerade = Farben getauscht
 	QElapsedTimer lastMoveClock;

@@ -4,6 +4,9 @@
 
 #include <cstdint>
 #include <bit>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace bb
 {
@@ -52,6 +55,33 @@ namespace bb
 	}
 
 	// Alle legalen Zuege fuer P gegen O.
+#if defined(__AVX2__)
+	// AVX2: die 4 Richtungsachsen (Verschiebung 1, 8, 9, 7) gleichzeitig, je nach oben und unten; die
+	// Gegnerkette wird mit Verdopplung (Kogge-Stone) in 4 statt 6 Schritten verlaengert. Gleiches Ergebnis.
+	inline u64 moves(u64 P, u64 O)
+	{
+		const __m256i shift1 = _mm256_set_epi64x(7, 9, 8, 1);
+		const __m256i shift2 = _mm256_set_epi64x(14, 18, 16, 2);
+		// Randmasken: Ketten in Zeilenrichtung (y) duerfen nicht ueber den Rand laufen
+		const __m256i mask = _mm256_set_epi64x(0x007E7E7E7E7E7E00LL, 0x007E7E7E7E7E7E00LL, 0x00FFFFFFFFFFFF00LL, 0x7E7E7E7E7E7E7E7ELL);
+		const __m256i PP = _mm256_set1_epi64x((long long)P);
+		const __m256i mO = _mm256_and_si256(_mm256_set1_epi64x((long long)O), mask);
+		__m256i fl = _mm256_and_si256(mO, _mm256_sllv_epi64(PP, shift1));
+		__m256i fr = _mm256_and_si256(mO, _mm256_srlv_epi64(PP, shift1));
+		fl = _mm256_or_si256(fl, _mm256_and_si256(mO, _mm256_sllv_epi64(fl, shift1)));
+		fr = _mm256_or_si256(fr, _mm256_and_si256(mO, _mm256_srlv_epi64(fr, shift1)));
+		const __m256i preL = _mm256_and_si256(mO, _mm256_sllv_epi64(mO, shift1));
+		const __m256i preR = _mm256_srlv_epi64(preL, shift1);
+		fl = _mm256_or_si256(fl, _mm256_and_si256(preL, _mm256_sllv_epi64(fl, shift2)));
+		fr = _mm256_or_si256(fr, _mm256_and_si256(preR, _mm256_srlv_epi64(fr, shift2)));
+		fl = _mm256_or_si256(fl, _mm256_and_si256(preL, _mm256_sllv_epi64(fl, shift2)));
+		fr = _mm256_or_si256(fr, _mm256_and_si256(preR, _mm256_srlv_epi64(fr, shift2)));
+		__m256i mm = _mm256_or_si256(_mm256_sllv_epi64(fl, shift1), _mm256_srlv_epi64(fr, shift1));
+		__m128i m = _mm_or_si128(_mm256_castsi256_si128(mm), _mm256_extracti128_si256(mm, 1));
+		m = _mm_or_si128(m, _mm_unpackhi_epi64(m, m));
+		return (u64)_mm_cvtsi128_si64(m) & ~(P | O);
+	}
+#else
 	inline u64 moves(u64 P, u64 O)
 	{
 		const u64 e = ~(P | O);
@@ -59,6 +89,7 @@ namespace bb
 			| movesInDirection<0, -1>(P, O, e) | movesInDirection<0, 1>(P, O, e)
 			| movesInDirection<1, -1>(P, O, e) | movesInDirection<1, 0>(P, O, e) | movesInDirection<1, 1>(P, O, e);
 	}
+#endif
 
 	// Umgedrehte Steine in einer Richtung beim Setzen auf m.
 	template<int DX, int DY>
@@ -74,12 +105,46 @@ namespace bb
 		return (x & P) ? line : 0;
 	}
 
-	// Steine, die beim Setzen auf das Feld m (genau ein Bit) umgedreht werden.
+	// Strahlen ab jedem Feld in die 8 Richtungen (ohne das Feld selbst): 4 mit steigenden, 4 mit fallenden Bitnummern.
+	struct RayTable
+	{
+		u64 up[64][4] = {}, down[64][4] = {};
+		constexpr RayTable()
+		{
+			constexpr int DIRS[8][2] = { { 0, 1 }, { 1, 0 }, { 1, 1 }, { 1, -1 }, { 0, -1 }, { -1, 0 }, { -1, -1 }, { -1, 1 } };
+			for (int sq = 0; sq < 64; sq++)
+				for (int d = 0; d < 8; d++)
+				{
+					u64 ray = 0;
+					for (int x = sq / 8 + DIRS[d][0], y = sq % 8 + DIRS[d][1]; x >= 0 && x < 8 && y >= 0 && y < 8;
+					     x += DIRS[d][0], y += DIRS[d][1])
+						ray |= 1ULL << (x * 8 + y);
+					(d < 4 ? up[sq][d] : down[sq][d - 4]) = ray;
+				}
+		}
+	};
+	inline constexpr RayTable RAYS{};
+
+	// Steine, die beim Setzen auf das Feld m (genau ein Bit) umgedreht werden. Ohne Schleifen und Spruenge:
+	// je Richtung das erste Feld auf dem Strahl, das kein Gegnerstein ist; ist es ein eigener Stein, wird
+	// alles davor umgedreht (steigend: niedrigstes Bit, fallend: hoechstes Bit).
 	inline u64 flips(u64 P, u64 O, u64 m)
 	{
-		return flipsInDirection<-1, -1>(P, O, m) | flipsInDirection<-1, 0>(P, O, m) | flipsInDirection<-1, 1>(P, O, m)
-			| flipsInDirection<0, -1>(P, O, m) | flipsInDirection<0, 1>(P, O, m)
-			| flipsInDirection<1, -1>(P, O, m) | flipsInDirection<1, 0>(P, O, m) | flipsInDirection<1, 1>(P, O, m);
+		const int sq = lsb(m);
+		u64 f = 0;
+		for (int d = 0; d < 4; d++)
+		{
+			const u64 up = RAYS.up[sq][d];
+			const u64 x = ~O & up;
+			const u64 first = x & (0 - x);
+			f |= (first - 1) & up & (0 - (u64)((first & P) != 0));
+
+			const u64 down = RAYS.down[sq][d];
+			const u64 y = ~O & down;
+			const u64 last = y ? (1ULL << (63 - std::countl_zero(y))) : 0;
+			f |= down & (0 - (last << 1)) & (0 - (u64)((last & P) != 0));
+		}
+		return f;
 	}
 
 	// Alle Felder, die an ein Feld aus b angrenzen.

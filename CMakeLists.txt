@@ -17,11 +17,16 @@ set(ENGINE_SOURCES
     src/evaluation.cpp
     src/game.cpp
     src/patterneval.cpp
+    src/openingbook.cpp
 )
 
 # Desktop (x86-64): AVX2/BMI2/POPCNT nutzen (Haswell 2013 und neuer), gemessen ~12 % schneller.
 # Auf sehr alten CPUs abschalten: -DREVERSI_AVX2=OFF
 option(REVERSI_AVX2 "Desktop-Build mit AVX2" ON)
+# Gelernte Bewertung: Modell 1 (11 Muster, schnell) oder 2 (14 Muster + potentielle Mobilitaet, genauer, langsamer).
+# Nach einem Wechsel neu trainieren (die Gewichtsdatei passt nur zu ihrem Modell).
+set(REVERSI_EVAL_MODEL 1 CACHE STRING "Modell der gelernten Bewertung (1 oder 2)")
+add_compile_definitions(REVERSI_EVAL_MODEL=${REVERSI_EVAL_MODEL})
 set(REVERSI_X86_DESKTOP OFF)
 if(NOT ANDROID AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|amd64")
     set(REVERSI_X86_DESKTOP ON)
@@ -56,6 +61,7 @@ qt_add_executable(reversi WIN32
     include/transpositiontable.h
     include/ui_reversigui.h
     include/patterneval.h
+    include/openingbook.h
 )
 target_include_directories(reversi PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(reversi PRIVATE Qt6::Widgets Threads::Threads)
@@ -66,9 +72,15 @@ target_compile_definitions(reversi PRIVATE APP_VERSION="${PROJECT_VERSION}")
 # Aendert sich der Ordner data/ (neue Datei), konfiguriert CMake beim naechsten Build automatisch neu.
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/data)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/data)
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/data/reversi_eval.bin)
-    qt_add_resources(reversi "eval_weights" PREFIX "/" FILES data/reversi_eval.bin)
-    message(STATUS "Gelernte Bewertung: eingebaut (data/reversi_eval.bin)")
+set(LEARNED_FILES "")
+foreach(learned reversi_eval.bin reversi_book.bin)
+    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/data/${learned})
+        list(APPEND LEARNED_FILES data/${learned})
+    endif()
+endforeach()
+if(LEARNED_FILES)
+    qt_add_resources(reversi "learned_data" PREFIX "/" FILES ${LEARNED_FILES})
+    message(STATUS "Gelernte Daten eingebaut: ${LEARNED_FILES}")
 else()
     message(STATUS "Gelernte Bewertung: keine (Stufe 10 spielt wie Stufe 9, bis trainiert wurde)")
 endif()

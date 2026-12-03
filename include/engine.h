@@ -5,6 +5,7 @@
 #include "bitboard.h"
 #include "transpositiontable.h"
 #include "patterneval.h"
+#include "openingbook.h"
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -34,6 +35,7 @@ namespace engine
 		double probCutConfidence = 1.5; // Sicherheitsabstand in Standardabweichungen (groesser = vorsichtiger)
 		bool patternEval = false; // gelernte Muster-Bewertung nutzen (falls geladen, sonst klassische)
 		std::shared_ptr<const pattern::Weights> weights; // optional: genau diese Gewichte (Training/Tests)
+		bool useBook = false;     // Eroeffnungsbuch nutzen (falls geladen)
 		bool timeLimited = false; // Stufe rechnet "so tief wie die Zeit erlaubt" (maxDepth ist nur das Ziel)
 		std::function<void(const Result&)> onProgress; // optional: nach jeder fertigen Iteration (Such-Thread!)
 	};
@@ -50,6 +52,8 @@ namespace engine
 	// Gelernte Bewertung fuer alle Suchen mit patternEval (threadsicher austauschbar, nullptr = keine).
 	void setPatternWeights(std::shared_ptr<const pattern::Weights> w);
 	std::shared_ptr<const pattern::Weights> patternWeights();
+	void setOpeningBook(std::shared_ptr<const book::Book> b);
+	std::shared_ptr<const book::Book> openingBook();
 
 	struct Result
 	{
@@ -60,6 +64,7 @@ namespace engine
 		bool wld = false;     // nur Sieg/Remis/Niederlage bewiesen
 		bool stopped = false; // per stop() abgebrochen
 		bool pattern = false; // score in Einheiten der Muster-Bewertung (pattern::SCALE je Stein)
+		bool book = false;    // Zug aus dem Eroeffnungsbuch (depth = 0)
 		long long nodes = 0;
 		double seconds = 0;
 	};

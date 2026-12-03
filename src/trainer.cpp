@@ -32,7 +32,10 @@ namespace trainer
 		constexpr int FIRST_PHASE = 10;        // Start in der Mitte (viele Daten), dann nach aussen
 		constexpr int MIN_SAMPLES = 2000;
 		// Partien ohne Ordner <N>: Zahl der Zufallszuege unbekannt (Egaroucid_Transcript: 10..19) -> 20 ueberspringen
-		constexpr int UNKNOWN_SKIP = 20;      // weniger: Gewichte der Nachbarphase uebernehmen
+		constexpr int UNKNOWN_SKIP = 20;
+		// Egaroucid hat die ersten Zuege per Negamax durchgerechnet (Stufe 17). Bis 13 Steine sind alle
+		// Nachfolger enthalten (gemessen), 14/15 nur teilweise -> nur bis 13 ins Buch (Buch bis Zug 9).
+		constexpr int BOOK_MAX_DISCS = 13;      // weniger: Gewichte der Nachbarphase uebernehmen
 
 		std::string fmt(double v, int prec)
 		{
@@ -86,6 +89,7 @@ namespace trainer
 			const Options& o;
 			int threads = 1;
 			PhaseData data[PHASES];
+			std::vector<book::Entry> bookEntries;
 			std::mt19937_64 rng{ 20261202 };
 			Clock::time_point start = Clock::now();
 
@@ -130,6 +134,7 @@ namespace trainer
 			long long loadScored(const std::string& text);
 			long long loadGames(const std::string& text, int skip);
 			bool loadData();
+			void buildBook();
 			void shuffleAll();
 
 			// Training
@@ -215,6 +220,8 @@ namespace trainer
 				}
 				if (!ok) continue;
 				const int label = std::atoi(l + 65);
+				if (popcount(P | O) <= BOOK_MAX_DISCS)
+					bookEntries.push_back({ P, O, (int8_t)std::clamp(label, -64, 64) });
 				add(P, O, label, true);
 				n++;
 			}
@@ -342,6 +349,72 @@ namespace trainer
 			return true;
 		}
 
+		// Eroeffnungsbuch speichern und beschreiben (Abdeckung: Stellungen, in denen ALLE Zuege im Buch stehen)
+		void Run::buildBook()
+		{
+			std::string path = o.bookPath;
+			if (path.empty())
+				path = (fs::path(o.outputPath).parent_path() / "reversi_book.bin").string();
+			if (bookEntries.empty())
+			{
+				log("Eroeffnungsbuch: keine Stellungen mit <= " + std::to_string(BOOK_MAX_DISCS) + " Steinen in den Daten");
+				return;
+			}
+			book::Book b;
+			b.build(std::move(bookEntries));
+			bookEntries.clear();
+			int perDiscs[65] = {}, covered[65] = {};
+			std::mt19937 r(1);
+			// Stichprobe: Zufallspartien entlang des Buchs
+			int bookPlies = 0, games = 0;
+			std::string sample;
+			for (int g = 0; g < 2000; g++)
+			{
+				u64 P = START_BLACK, O = START_WHITE;
+				int ply = 0;
+				for (;; ply++)
+				{
+					const int d = popcount(P | O);
+					perDiscs[d]++;
+					const book::Choice c = b.choose(P, O, r);
+					if (c.move < 0) break;
+					covered[d]++;
+					if (g == 0)
+						sample += std::string(1, char('a' + c.move / 8)) + char('1' + c.move % 8) + "(" + std::to_string(c.value) + ") ";
+					// Zufaellig unter den Zuegen, die hoechstens 2 Steine schlechter sind (wie ein Mensch, der abweicht)
+					std::vector<int> ok;
+					for (u64 mv = moves(P, O); mv; mv &= mv - 1)
+					{
+						const Position n = play(P, O, mv & (0 - mv));
+						int v;
+						if (b.lookup(n.P, n.O, v) && -v >= c.value - 2) ok.push_back(lsb(mv));
+					}
+					const int sq = ok.empty() ? c.move : ok[r() % ok.size()];
+					const Position n = play(P, O, 1ULL << sq);
+					P = n.P; O = n.O;
+				}
+				bookPlies += ply;
+				games++;
+			}
+			const std::time_t now = std::time(nullptr);
+			char date[32];
+			std::strftime(date, sizeof date, "%Y-%m-%d %H:%M", std::localtime(&now));
+			b.info = std::string("Buch ") + date + ", " + std::to_string(b.size()) + " Stellungen bis " + std::to_string(b.maxDiscs())
+			       + " Steine, Daten: Egaroucid (Takuto Yamana)";
+			std::string err;
+			std::error_code ec;
+			if (fs::path(path).has_parent_path()) fs::create_directories(fs::path(path).parent_path(), ec);
+			if (!b.save(path + ".tmp", &err)) { log("Eroeffnungsbuch: " + err); return; }
+			fs::rename(path + ".tmp", path, ec);
+			log("BUCH stellungen=" + std::to_string(b.size()) + " max_steine=" + std::to_string(b.maxDiscs())
+			    + " mittlere_buchtiefe=" + fmt((double)bookPlies / games, 2) + " datei=" + path);
+			std::string cov = "BUCH abdeckung (steine:im_buch/erreicht):";
+			for (int d = 4; d <= b.maxDiscs(); d++)
+				if (perDiscs[d]) cov += " " + std::to_string(d) + ":" + std::to_string(covered[d]) + "/" + std::to_string(perDiscs[d]);
+			log(cov);
+			log("BUCH beispiel_bestzuege: " + sample);
+		}
+
 		void Run::shuffleAll()
 		{
 			for (PhaseData& d : data)
@@ -369,7 +442,7 @@ namespace trainer
 				uint32_t slotOffset[FEATURES];
 				for (int i = 0; i < FEATURES; i++)
 					slotOffset[i] = i < PATTERNS * SYMMETRIES ? patternOffset(i / SYMMETRIES)
-					              : MOBILITY_OFFSET + (i - PATTERNS * SYMMETRIES) * MOBILITY_SIZE;
+					              : EXTRA_OFFSET[i - PATTERNS * SYMMETRIES];
 				std::vector<uint16_t> F(n * FEATURES);
 				parallelFor(threads, n, [&](size_t b, size_t e, int) {
 					uint32_t f[FEATURES];
@@ -471,6 +544,7 @@ namespace trainer
 			if (D < 5 || o.calibrationPositions <= 0) return;
 			auto shared = std::make_shared<Weights>(wts);
 			shared->hasProbCut = false;
+			shared->prepare(); // schnelle (inkrementelle) Bewertung in der Kalibriersuche
 
 			// Stellungen aus den Kontrolldaten, gleichmaessig ueber Phasen mit >= 20 freien Feldern
 			std::vector<std::pair<u64, u64>> pos;
@@ -582,6 +656,7 @@ namespace trainer
 				rep.seconds = elapsed();
 				return rep;
 			}
+			buildBook(); // sofort: braucht kein Training
 			shuffleAll();
 			for (const PhaseData& d : data) rep.positions += (long long)d.y.size();
 
@@ -634,6 +709,8 @@ namespace trainer
 			rep.seconds = elapsed();
 			rep.message = "fertig: " + o.outputPath;
 			log("Gespeichert: " + o.outputPath + " (" + fmt(rep.seconds / 60, 1) + " min)");
+			log("ERGEBNIS fehler=" + fmt(rep.validationMae, 3) + " stellungen=" + std::to_string(rep.positions) + " threads="
+			    + std::to_string(threads) + " je_phase=" + std::to_string(o.positionsPerPhase) + " dauer_s=" + fmt(rep.seconds, 0));
 			progress(1.0, "fertig");
 			return rep;
 		}

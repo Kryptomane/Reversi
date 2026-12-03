@@ -7,8 +7,10 @@
 //                      Wert = Endergebnis der Partie (Ordner ohne Zahl, z. B. Egaroucid_Transcript: 20 uebersprungen)
 // Je Spielphase werden bis zu positionsPerPhase Stellungen genommen, die Gewichte per Adam gelernt
 // (2 % der Daten zur Kontrolle zurueckgehalten), danach ProbCut fuer die neue Bewertung kalibriert.
+// Aus den bewerteten Stellungen der ersten Zuege (bis 15 Steine) entsteht zusaetzlich das Eroeffnungsbuch.
 
 #include "patterneval.h"
+#include "openingbook.h"
 #include <atomic>
 #include <functional>
 #include <string>
@@ -19,6 +21,7 @@ namespace trainer
 	{
 		std::string dataRoot;            // Ordner mit den Egaroucid_Train_Data*-Ordnern
 		std::string outputPath;          // Ziel der Gewichtsdatei
+		std::string bookPath;            // Ziel des Eroeffnungsbuchs (leer = reversi_book.bin neben outputPath)
 		int positionsPerPhase = 2000000; // je Phase (2 Steine); ~25 Byte RAM je Stellung (2 Mio -> ~1,5 GB)
 		int maxEpochs = 40;              // Durchlaeufe je Phase (bricht frueher ab, wenn nichts mehr besser wird)
 		double learningRate = 0.02;      // Adam-Schrittweite in Steinen

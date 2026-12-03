@@ -19,6 +19,10 @@
 #include <QDebug>
 #include <cstdlib>
 #include <random>
+#include <functional>
+#include <cmath>
+#include <QJsonArray>
+#include <QJsonObject>
 
 ReversiGui::ReversiGui(QWidget* parent) : QWidget(parent), ui(new Ui::ReversiGui)
 {
@@ -49,6 +53,7 @@ ReversiGui::ReversiGui(QWidget* parent) : QWidget(parent), ui(new Ui::ReversiGui
 		matchPanel->hide();
 		connect(matchPanel, &MatchPanel::startRequested, this, &ReversiGui::onMatchStart);
 		connect(matchPanel, &MatchPanel::stopRequested, this, [this]() { onMatchStop(); });
+		connect(matchPanel, &MatchPanel::opponentChanged, this, [this]() { if (mode == Mode::Match) updateView(); });
 		connect(matchPanel->player(), &EgaroucidPlayer::moveReady, this, &ReversiGui::onEgaroucidMove);
 		connect(matchPanel->player(), &EgaroucidPlayer::failed, this, [this](const QString& msg) {
 			if (mode == Mode::Match && matchPanel->isRunning())
@@ -194,6 +199,7 @@ void ReversiGui::startGame(const Game::StartOptions& start)
 	ai.clear();
 	clearFrames();
 	playedMoves.clear();
+	moveInfo.clear();
 	handleTurn(Game::Turn::Next);
 }
 
@@ -371,7 +377,23 @@ void ReversiGui::applyComputerMove(const engine::Result& r)
 {
 	computerThinking = false;
 	qDebug() << "PC-Zug" << r.move / 8 << r.move % 8 << "Tiefe" << r.depth << "Wert" << r.score
-	         << (r.exact ? "exakt" : r.wld ? "WLD" : "") << "Knoten" << r.nodes << "Zeit" << r.seconds;
+	         << (r.exact ? "exakt" : r.wld ? "WLD" : "") << (r.book ? "Buch" : "") << "Knoten" << r.nodes << "Zeit" << r.seconds;
+	QJsonObject info;
+	info[QStringLiteral("von")] = mode == Mode::Match ? (isComputer(game.toMove()) ? QStringLiteral("A") : QStringLiteral("B")) : QStringLiteral("PC");
+	info[QStringLiteral("tiefe")] = r.depth;
+	// Wert aus Sicht des Ziehenden in Steinen (klassische Bewertung: eigene Einheit, Feld "wert_klassisch")
+	if (r.exact || r.wld)
+		info[QStringLiteral("wert")] = r.score > 0 ? r.score - engine::WIN : r.score < 0 ? r.score + engine::WIN : 0;
+	else if (r.pattern)
+		info[QStringLiteral("wert")] = std::round(10.0 * r.score / pattern::SCALE) / 10.0;
+	else
+		info[QStringLiteral("wert_klassisch")] = r.score;
+	info[QStringLiteral("exakt")] = r.exact;
+	info[QStringLiteral("wld")] = r.wld;
+	info[QStringLiteral("buch")] = r.book;
+	info[QStringLiteral("s")] = std::round(r.seconds * 1000.0) / 1000.0;
+	info[QStringLiteral("knoten")] = (double)r.nodes;
+	pendingMoveInfo = info;
 	handleTurn(playAndRemember(r.move, true));
 }
 
@@ -394,6 +416,10 @@ Game::Turn ReversiGui::playAndRemember(int square, bool showFrames)
 	}
 	animateNextUpdate = true;
 	playedMoves.emplace_back(mover == Color::Black, square);
+	if (pendingMoveInfo.isEmpty())
+		pendingMoveInfo[QStringLiteral("von")] = QStringLiteral("Mensch");
+	moveInfo.push_back(pendingMoveInfo);
+	pendingMoveInfo = QJsonObject();
 	lastMoveClock.start();
 	return game.play(square);
 }
@@ -815,6 +841,8 @@ void ReversiGui::setupLevelBox()
 	ui->levelBox->setCurrentIndex(std::clamp(QSettings().value("level", 5).toInt(), 1, engine::LEVELS) - 1);
 	connect(ui->levelBox, &QComboBox::currentIndexChanged, this, [this]() {
 		QSettings().setValue("level", level()); // gilt ab dem naechsten PC-Zug
+		if (mode == Mode::Match)
+			updateView(); // Kurzname "SP n" im Steinstand
 	});
 }
 
@@ -835,36 +863,58 @@ void ReversiGui::updateLevelNames()
 	}
 }
 
-// Gelernte Gewichte suchen: Projektordner (frisch trainiert, nur Desktop), neben dem Programm, eingebaut (qrc).
-void ReversiGui::loadPatternWeights()
+// Gelernte Daten suchen: Projektordner (frisch trainiert, nur Desktop), neben dem Programm, eingebaut (qrc).
+// Liefert den Inhalt der ersten lesbaren Datei, die `accept` annimmt.
+static bool loadLearnedFile(const QString& name, const std::function<bool(const QByteArray&, std::string&)>& accept)
 {
 	QStringList candidates;
 #ifndef Q_OS_ANDROID
 #ifdef REVERSI_SOURCE_DIR
-	candidates << QStringLiteral(REVERSI_SOURCE_DIR "/data/reversi_eval.bin");
+	candidates << QStringLiteral(REVERSI_SOURCE_DIR "/data/") + name;
 #endif
-	candidates << QCoreApplication::applicationDirPath() + QStringLiteral("/reversi_eval.bin");
+	candidates << QCoreApplication::applicationDirPath() + QStringLiteral("/") + name;
 #endif
-	candidates << QStringLiteral(":/data/reversi_eval.bin");
+	candidates << QStringLiteral(":/data/") + name;
 	for (const QString& path : candidates)
 	{
 		QFile f(path);
 		if (!f.open(QIODevice::ReadOnly))
 			continue;
-		const QByteArray bytes = f.readAll();
-		auto w = std::make_shared<pattern::Weights>();
 		std::string err;
-		if (w->loadFromMemory(bytes.constData(), (size_t)bytes.size(), &err))
+		if (accept(f.readAll(), err))
 		{
-			engine::setPatternWeights(w);
-			weightsInfo = QString::fromStdString(w->info);
-			qDebug() << "Bewertung geladen:" << path << weightsInfo;
-			return;
+			qDebug() << "Geladen:" << path;
+			return true;
 		}
-		qDebug() << "Gewichtsdatei unbrauchbar:" << path << err.c_str();
+		qDebug() << "Datei unbrauchbar:" << path << err.c_str();
 	}
-	engine::setPatternWeights(nullptr);
+	return false;
+}
+
+// Gelernte Bewertung und Eroeffnungsbuch (beide nur fuer Stufe 10 und den Tipp)
+void ReversiGui::loadPatternWeights()
+{
 	weightsInfo.clear();
+	const bool weightsOk = loadLearnedFile(QStringLiteral("reversi_eval.bin"), [this](const QByteArray& bytes, std::string& err) {
+		auto w = std::make_shared<pattern::Weights>();
+		if (!w->loadFromMemory(bytes.constData(), (size_t)bytes.size(), &err))
+			return false;
+		engine::setPatternWeights(w);
+		weightsInfo = QString::fromStdString(w->info);
+		return true;
+	});
+	if (!weightsOk)
+		engine::setPatternWeights(nullptr);
+	const bool bookOk = loadLearnedFile(QStringLiteral("reversi_book.bin"), [this](const QByteArray& bytes, std::string& err) {
+		auto b = std::make_shared<book::Book>();
+		if (!b->loadFromMemory(bytes.constData(), (size_t)bytes.size(), &err))
+			return false;
+		engine::setOpeningBook(b);
+		weightsInfo += QStringLiteral("\n") + QString::fromStdString(b->info);
+		return true;
+	});
+	if (!bookOk)
+		engine::setOpeningBook(nullptr);
 }
 
 // Wechsel zwischen PC- und Zwei-Spieler-Modus: die laufende Partie geht einfach weiter.
@@ -968,6 +1018,7 @@ void ReversiGui::startMatchGame()
 	ai2.clear();
 	clearFrames();
 	playedMoves.clear();
+	moveInfo.clear();
 	if (matchGameIndex % 2 == 0)
 	{
 		matchOpening.clear();
@@ -989,7 +1040,10 @@ void ReversiGui::startMatchGame()
 	}
 	computerColor = matchGameIndex % 2 == 0 ? Color::Black : Color::White; // Farbe der Reversi-Engine
 	for (int sq : matchOpening)
+	{
+		pendingMoveInfo[QStringLiteral("von")] = QStringLiteral("Z"); // Zufallseroeffnung
 		playAndRemember(sq, false);
+	}
 	animateNextUpdate = false;
 	handleTurn(Game::Turn::Next);
 }
@@ -1022,6 +1076,7 @@ void ReversiGui::onEgaroucidMove(int square, int forPosition)
 		QTimer::singleShot(wait + 30, this, [this, square, forPosition]() { onEgaroucidMove(square, forPosition); });
 		return;
 	}
+	pendingMoveInfo[QStringLiteral("von")] = QStringLiteral("B");
 	handleTurn(playAndRemember(square, true));
 }
 
@@ -1040,6 +1095,20 @@ QString ReversiGui::matchName(Color c) const
 	return matchPanel ? matchPanel->opponentName() : QString();
 }
 
+QJsonArray ReversiGui::movesJson() const
+{
+	QJsonArray a;
+	for (size_t i = 0; i < playedMoves.size(); i++)
+	{
+		QJsonObject o = i < moveInfo.size() ? moveInfo[i] : QJsonObject();
+		const int sq = playedMoves[i].second;
+		o[QStringLiteral("z")] = QString(QLatin1Char(char('a' + sq / 8))) + QString::number(sq % 8 + 1);
+		o[QStringLiteral("farbe")] = playedMoves[i].first ? QStringLiteral("S") : QStringLiteral("W");
+		a.append(o);
+	}
+	return a;
+}
+
 QString ReversiGui::transcript() const
 {
 	QString t;
@@ -1052,7 +1121,8 @@ void ReversiGui::onMatchGameOver()
 {
 	if (!matchPanel)
 		return;
-	matchPanel->recordGame(level(), computerColor == Color::Black, game.count(Color::Black), game.count(Color::White), transcript());
+	matchPanel->recordGame(level(), computerColor == Color::Black, game.count(Color::Black), game.count(Color::White), transcript(),
+	                       movesJson(), (int)matchOpening.size());
 	matchGameIndex++;
 	if (!matchPanel->isRunning())
 		return;
@@ -1105,8 +1175,8 @@ void ReversiGui::updateView()
 		const QString border = running && game.toMove() == c ? QStringLiteral("#43a047") : QStringLiteral("#8a8a8a"); // gruen = am Zug, grau = Kontur
 		return colors + QStringLiteral(" border: 3px solid ") + border + ";";
 	};
-	ui->BlackChipsLabel->setText(QStringLiteral("Schwarz  ") + QString::number(game.count(Color::Black)));
-	ui->WhiteChipsLabel->setText(QStringLiteral("Wei\u00DF  ") + QString::number(game.count(Color::White)));
+	ui->BlackChipsLabel->setText(QStringLiteral("Schwarz ") + QString::number(game.count(Color::Black)) + QStringLiteral(" \u2013 ") + playerTag(Color::Black));
+	ui->WhiteChipsLabel->setText(QStringLiteral("Wei\u00DF ") + QString::number(game.count(Color::White)) + QStringLiteral(" \u2013 ") + playerTag(Color::White));
 	ui->BlackChipsLabel->setStyleSheet(scoreStyle(Color::Black));
 	ui->WhiteChipsLabel->setStyleSheet(scoreStyle(Color::White));
 	ui->undoButton->setEnabled(game.canUndo() && !undoAsked && mode != Mode::Match);
@@ -1120,6 +1190,8 @@ void ReversiGui::updateHintLabel(const engine::Result* r)
 	if (r && (r->exact || r->wld))
 		text += r->score > 0 ? QStringLiteral(" (Sieg sicher)")
 		      : r->score < 0 ? QStringLiteral(" (beste Verteidigung)") : QStringLiteral(" (Remis sicher)");
+	else if (r && r->book)
+		text += QStringLiteral(" (Er\u00F6ffnungsbuch)");
 	else if (r)
 		text += QStringLiteral(" (Tiefe ") + QString::number(r->depth) + ")";
 	ui->hintBox->setText(text);
@@ -1128,6 +1200,22 @@ void ReversiGui::updateHintLabel(const engine::Result* r)
 void ReversiGui::showStatus(const QString& text)
 {
 	ui->MessageLabel->setText(text);
+}
+
+// Wer spielt diese Farbe: PC/Du, ueber Bluetooth Du/Hu (Mensch am anderen Geraet), zu zweit H1/H2,
+// beim Zuschauen die Kurznamen der Programme (SP = SpeedyPower, Ega = Egaroucid).
+QString ReversiGui::playerTag(Color c) const
+{
+	switch (mode)
+	{
+	case Mode::TwoPlayers: return c == Color::Black ? QStringLiteral("H1") : QStringLiteral("H2");
+	case Mode::Bluetooth: return c == myColor ? QStringLiteral("Du") : QStringLiteral("Hu");
+	case Mode::Match:
+		if (isComputer(c) || !matchPanel)
+			return QStringLiteral("SP ") + QString::number(level());
+		return matchPanel->opponentShortName();
+	default: return isComputer(c) ? QStringLiteral("PC") : QStringLiteral("Du");
+	}
 }
 
 QString ReversiGui::colorName(Color c)

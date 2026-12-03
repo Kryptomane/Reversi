@@ -85,7 +85,7 @@ public:
 		WhiteChipsLabel->setObjectName(QStringLiteral("WhiteChipsLabel"));
 		QFont sf = base;
 		sf.setBold(true);
-		sf.setPointSizeF(base.pointSizeF() * 1.15);
+		sf.setPointSizeF(base.pointSizeF() * 0.95); // etwas kleiner: dahinter steht, wer die Farbe spielt
 		for (QLabel* l : { BlackChipsLabel, WhiteChipsLabel })
 		{
 			l->setFont(sf);

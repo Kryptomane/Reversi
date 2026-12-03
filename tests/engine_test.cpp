@@ -1,5 +1,5 @@
 // Tests fuer Zuggenerator, Spielablauf, Bewertung und Engine (ohne Qt). Rueckgabe 0 = alles gruen.
-//   g++ -O2 -std=c++20 -pthread -Iinclude -Itests tests/engine_test.cpp src/engine.cpp src/evaluation.cpp src/game.cpp src/patterneval.cpp
+//   g++ -O2 -std=c++20 -pthread -Iinclude -Itests tests/engine_test.cpp src/engine.cpp src/evaluation.cpp src/game.cpp src/patterneval.cpp src/openingbook.cpp
 #include "testutil.h"
 #include "evaluation.h"
 #include "game.h"
@@ -283,6 +283,73 @@ static void testPatternSearch()
 	check(ok, "Muster-Bewertung: Endspiel exakt, Stufe 10 ohne Gewichte = 9");
 }
 
+static void testIncrementalEval()
+{
+	// Inkrementelle Bewertung (vorbereitete Gewichte) muss exakt wie die volle rechnen: gleiche Zuege,
+	// Werte und Knotenzahlen. Die Kopie ohne prepare() rechnet voll.
+	auto inc = randomWeights();
+	inc->prepare();
+	auto full = std::make_shared<pattern::Weights>();
+	for (int p = 0; p < pattern::PHASES; p++)
+		std::copy(inc->phase(p), inc->phase(p) + pattern::WEIGHTS_PER_PHASE, full->phase(p));
+	bool ok = inc->prepared() && !full->prepared();
+	for (const auto& p : samplePositions(24, 6, 55))
+	{
+		engine::Engine a(18), b(18);
+		engine::Settings s;
+		s.maxDepth = 8;
+		s.endgameEmpties = 0;
+		s.threads = 1;
+		s.timeMs = 100000;
+		s.probCut = true;
+		s.weights = inc;
+		const engine::Result ri = a.search(p.P, p.O, s);
+		s.weights = full;
+		const engine::Result rf = b.search(p.P, p.O, s);
+		ok &= ri.move == rf.move && ri.score == rf.score && ri.nodes == rf.nodes;
+	}
+	check(ok, "Muster-Bewertung: inkrementell == voll (Zug, Wert, Knoten)");
+}
+
+static void testOpeningBook()
+{
+	// Kleines Buch: Startstellung und alle Nachfolger (die untereinander symmetrisch sind)
+	std::vector<book::Entry> e;
+	const u64 P = bb::START_BLACK, O = bb::START_WHITE;
+	e.push_back({ P, O, 0 });
+	int i = 0;
+	for (u64 mv = bb::moves(P, O); mv; mv &= mv - 1, i++)
+	{
+		const bb::Position n = bb::play(P, O, mv & (0 - mv));
+		e.push_back({ n.P, n.O, (int8_t)(i == 0 ? -6 : 4) }); // symmetrisch: kanonisch bleibt einer
+	}
+	book::Book b;
+	b.build(e);
+	std::mt19937 r(1);
+	const book::Choice c = b.choose(P, O, r);
+	bool ok = c.move >= 0 && (bb::moves(P, O) & (1ULL << c.move));
+	int v;
+	ok &= b.lookup(P, O, v) && v == 0;
+	const std::string path = (std::filesystem::temp_directory_path() / "reversi_book_test.bin").string();
+	book::Book l;
+	ok &= b.save(path, nullptr) && l.load(path, nullptr) && l.size() == b.size() && l.maxDiscs() == b.maxDiscs();
+	ok &= l.choose(P, O, r).value == c.value;
+	std::filesystem::remove(path);
+	// kanonische Form ist fuer alle 8 Spiegelungen gleich
+	for (const auto& p : samplePositions(20, 20, 9))
+	{
+		u64 a = p.P, o = p.O;
+		pattern::canonical(a, o);
+		for (int k = 1; k < 8; k++)
+		{
+			u64 x = transformRef(p.P, k), y = transformRef(p.O, k);
+			pattern::canonical(x, y);
+			ok &= x == a && y == o;
+		}
+	}
+	check(ok, "Eroeffnungsbuch: Zugwahl, Datei, kanonische Form");
+}
+
 int main()
 {
 	testPerft();
@@ -298,6 +365,8 @@ int main()
 	testPatternSymmetry();
 	testPatternFile();
 	testPatternSearch();
+	testIncrementalEval();
+	testOpeningBook();
 	printf(failures ? "\n%d Test(s) fehlgeschlagen\n" : "\nAlle Tests gruen\n", failures);
 	return failures ? 1 : 0;
 }

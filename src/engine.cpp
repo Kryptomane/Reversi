@@ -6,6 +6,7 @@
 #include <vector>
 #include <random>
 #include <cmath>
+#include <cstring>
 
 namespace engine
 {
@@ -131,8 +132,29 @@ namespace engine
 		int orderingNoise;                  // Helfer: abweichende Zugsortierung (Lazy SMP)
 		long long nodes = 0;
 
+		// Inkrementelle Muster-Bewertung: Indizes je Halbzug-Ebene, aus Sicht des Spielers, der beim Aufruf von
+		// searchFrom am Zug war. Im exakten Endspiel (Tiefe >= freie Felder) wird nie bewertet -> nicht gepflegt.
+		static constexpr int MAX_PLY = 64;
+		bool incremental = false;
+		int ply = 0;
+		bool rootToMove = true;
+		pattern::Indices fidx[MAX_PLY];
+
 		Searcher(Engine& eng, bool ct, const std::atomic<bool>* ps = nullptr, int noise = 0)
-			: e(eng), checkTime(ct), phaseStop(ps), orderingNoise(noise) {}
+			: e(eng), checkTime(ct), phaseStop(ps), orderingNoise(noise)
+		{
+			incremental = e.pw && e.pw->prepared();
+		}
+
+		// Einstieg von aussen (Wurzel, Helfer): Indizes fuer diese Stellung neu aufbauen.
+		int searchFrom(u64 P, u64 O, int depth, int alpha, int beta)
+		{
+			ply = 0;
+			rootToMove = true;
+			if (incremental)
+				pattern::initIndices(P, O, fidx[0]);
+			return negamax(P, O, depth, alpha, beta, false);
+		}
 		~Searcher() { e.nodes += nodes; }
 
 		bool halted() const
@@ -271,11 +293,21 @@ namespace engine
 
 			nodes++;
 			if (timeUp()) return 0;
-			if (depth <= 0) return e.pw ? e.pw->evaluate(P, O) : eval::evaluate(P, O);
+			if (depth <= 0)
+			{
+				if (!e.pw) return eval::evaluate(P, O);
+				return incremental ? e.pw->evaluateIndexed(fidx[ply], P, O, rootToMove) : e.pw->evaluate(P, O);
+			}
 
 			const u64 mv = moves(P, O);
 			if (!mv) // passen kostet keine Tiefe; koennen beide nicht, ist das Spiel aus
-				return passed ? terminalScore(P, O) : -negamax(O, P, depth, -beta, -alpha, true);
+			{
+				if (passed) return terminalScore(P, O);
+				rootToMove = !rootToMove; // Passen: Brett (und Indizes) gleich, nur die Seite wechselt
+				const int v = -negamax(O, P, depth, -beta, -alpha, true);
+				rootToMove = !rootToMove;
+				return v;
+			}
 
 			// Endspiel: mehr als 64 - 2 * (stabile Gegnersteine) Differenz ist nicht erreichbar
 			if (depth >= empties && empties >= STABILITY_CUT_EMPTIES)
@@ -302,13 +334,23 @@ namespace engine
 
 			MoveList list = orderMoves(P, O, mv, depth, ttMove);
 			const int alphaOrig = alpha;
+			const bool track = incremental && depth < empties && ply + 1 < MAX_PLY; // darunter wird noch bewertet
 			int best = -INF, bestMove = list.sq[0];
 			for (int i = 0; i < list.n; i++)
 			{
 				list.bringBestTo(i);
 				const u64 m = 1ULL << list.sq[i];
 				const u64 f = depth >= MOBILITY_ORDER_DEPTH ? list.flip[i] : flips(P, O, m);
+				if (track)
+				{
+					std::memcpy(fidx[ply + 1], fidx[ply], sizeof fidx[0]);
+					pattern::applyMove(fidx[ply + 1], list.sq[i], f, rootToMove);
+				}
+				ply++;
+				rootToMove = !rootToMove;
 				const int v = searchChild(O & ~f, P | f | m, depth, alpha, beta, i == 0);
+				ply--;
+				rootToMove = !rootToMove;
 				if (halted()) return 0;
 				if (v > best)
 				{
@@ -354,12 +396,12 @@ namespace engine
 			for (int t = 1; t < nThreads; t++)
 				helpers.emplace_back([&, t]() {
 					Searcher h(*this, checkTime, &mainDone, t * 7919);
-					h.negamax(child.P, child.O, depth - 1 + (t & 1), -beta, -alpha, false);
+					h.searchFrom(child.P, child.O, depth - 1 + (t & 1), -beta, -alpha);
 				});
 		int value;
 		{
 			Searcher s(*this, checkTime);
-			value = -s.negamax(child.P, child.O, depth - 1, -beta, -alpha, false);
+			value = -s.searchFrom(child.P, child.O, depth - 1, -beta, -alpha);
 		}
 		mainDone = true;
 		for (auto& t : helpers) t.join();
@@ -384,7 +426,7 @@ namespace engine
 				const int a = currentAlpha();
 				if (a >= beta) break;
 				const Position child = play(P, O, 1ULL << rm.sq[i]);
-				int v = -s.negamax(child.P, child.O, depth - 1, -a - 1, -a, false); // Nullfenster
+				int v = -s.searchFrom(child.P, child.O, depth - 1, -a - 1, -a); // Nullfenster
 				if (abort) break;
 				if (v > a && v < beta)
 				{
@@ -392,7 +434,7 @@ namespace engine
 					// Thread kann alpha erhoeht haben; ohne Nachrechnen waere v nur eine Schranke.
 					const int a2 = currentAlpha();
 					if (a2 >= beta) break;
-					v = -s.negamax(child.P, child.O, depth - 1, -beta, -a2, false);
+					v = -s.searchFrom(child.P, child.O, depth - 1, -beta, -a2);
 					if (abort) break;
 				}
 				std::lock_guard<std::mutex> lk(mtx);
@@ -505,7 +547,7 @@ namespace engine
 		for (int i = 0; i < rm.n; i++)
 		{
 			const Position child = play(P, O, 1ULL << rm.sq[i]);
-			int v = -s.negamax(child.P, child.O, depth - 1, -INF, INF, false);
+			int v = -s.searchFrom(child.P, child.O, depth - 1, -INF, INF);
 			if (abort) return -1;
 			if (!isProvenResult(v))
 				v += dist(rng);
@@ -539,6 +581,21 @@ namespace engine
 		res.move = rm.sq[0];
 		if (rm.n == 1) return finish(); // nur ein Zug moeglich: sofort spielen
 
+		if (s.useBook)
+			if (const auto bk = openingBook())
+			{
+				static thread_local std::mt19937 rng{ std::random_device{}() };
+				const book::Choice c = bk->choose(P, O, rng);
+				if (c.move >= 0)
+				{
+					res.move = c.move;
+					res.score = c.value * pattern::SCALE;
+					res.pattern = true; // Einheit wie die gelernte Bewertung
+					res.book = true;
+					return finish();
+				}
+			}
+
 		const int empties = popcount(~(P | O));
 		const bool endgame = empties <= s.endgameEmpties;
 
@@ -568,6 +625,19 @@ namespace engine
 	{
 		std::mutex weightsMutex;
 		std::shared_ptr<const pattern::Weights> currentWeights;
+		std::shared_ptr<const book::Book> currentBook;
+	}
+
+	void setOpeningBook(std::shared_ptr<const book::Book> b)
+	{
+		std::lock_guard<std::mutex> lk(weightsMutex);
+		currentBook = std::move(b);
+	}
+
+	std::shared_ptr<const book::Book> openingBook()
+	{
+		std::lock_guard<std::mutex> lk(weightsMutex);
+		return currentBook;
 	}
 
 	void setPatternWeights(std::shared_ptr<const pattern::Weights> w)
@@ -605,8 +675,9 @@ namespace engine
 			{ 15,   0, 20, 20, false, false, false },  //  8 Meister
 			{ 21,   0, 24, 30, true,  false, true  },  //  9 Grossmeister: klassische Bewertung, so tief wie in 30 s
 			                                           //    moeglich (Ziel 21; jede Tiefe mehr kostet ~2,7x Zeit)
-			{ 21,   0, 24, 40, true,  true,  false },  // 10 Weltklasse: gelernte Muster-Bewertung (Egaroucid-Daten);
-			                                           //    ProbCut schneidet viel mehr -> Tiefe 21 meist in wenigen s
+			{ 23,   0, 25, 40, true,  true,  false },  // 10 Weltklasse: gelernte Muster-Bewertung (Egaroucid-Daten);
+			                                           //    ProbCut schneidet viel mehr + schnelle Suche -> Tiefe 23,
+			                                           //    perfektes Endspiel ab 25 freien Feldern
 		};
 
 		// Ab 22 freien Feldern auch die genaue Steindifferenz rechnen (PC < 1 s). Ohne das spielte eine
@@ -631,6 +702,7 @@ namespace engine
 		s.maximizeMargin = !l.selective;
 		s.marginEmpties = MARGIN_EMPTIES;
 		s.patternEval = l.learned;
+		s.useBook = l.learned; // Buch gehoert zum "gelernten" Wissen: nur Stufe 10
 		s.timeLimited = l.timed;
 		return s;
 	}
@@ -645,6 +717,7 @@ namespace engine
 		s.maximizeMargin = false;
 		s.marginEmpties = MARGIN_EMPTIES;
 		s.patternEval = true;  // gelernte Bewertung, sobald geladen
+		s.useBook = true;
 		return s;
 	}
 }

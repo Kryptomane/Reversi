@@ -1,5 +1,6 @@
 #include "patterneval.h"
 #include <array>
+#include <utility>
 #include <cstring>
 #include <fstream>
 
@@ -65,8 +66,10 @@ namespace pattern
 			return (unsigned)((((b >> d) & mask) * GATHER) >> 56) & ((1u << n) - 1);
 		}
 
-		// Muster p aus einem (gespiegelten) Brett: Bits der beteiligten Felder, dicht gepackt
-		inline unsigned extract(u64 b, int p)
+		// Muster p aus einem (gespiegelten) Brett: Bits der beteiligten Felder, dicht gepackt.
+		// Als Template, damit jede Musterschleife ohne Fallunterscheidung uebersetzt wird (schneller).
+		template<int p>
+		inline unsigned extractT(u64 b)
 		{
 			switch (p)
 			{
@@ -80,7 +83,27 @@ namespace pattern
 			case 7: return diag(b, 1, 7);
 			case 8: return diag(b, 2, 6);
 			case 9: return diag(b, 3, 5);
-			default: return diag(b, 4, 4);
+			case 10: return diag(b, 4, 4);
+			case 11: // Ecken-Dreieck: Felder mit x + y <= 3
+				return (unsigned)((b & 15) | ((b >> 4) & 0x70) | ((b >> 9) & 0x180) | ((b >> 15) & 0x200));
+			case 12: // Rand + Block: Rand x = 0,2,3,4,5,7 und darunter x = 2..5
+				return (unsigned)((b & 1) | ((b >> 15) & 2) | ((b >> 22) & 4) | ((b >> 29) & 8) | ((b >> 36) & 16)
+				                  | ((b >> 51) & 32) | ((b >> 11) & 64) | ((b >> 18) & 128) | ((b >> 25) & 256) | ((b >> 32) & 512));
+			default: // Kreuz: Diagonale a1-d4 und die beiden Nachbardiagonalen
+				return (unsigned)((b & 1) | ((b >> 8) & 2) | ((b >> 16) & 4) | ((b >> 24) & 8) | ((b >> 4) & 16)
+				                  | ((b >> 12) & 32) | ((b >> 20) & 64) | ((b << 6) & 128) | ((b >> 2) & 256) | ((b >> 10) & 512));
+			}
+		}
+
+		inline unsigned extract(u64 b, int p)
+		{
+			switch (p)
+			{
+			case 0: return extractT<0>(b);   case 1: return extractT<1>(b);   case 2: return extractT<2>(b);
+			case 3: return extractT<3>(b);   case 4: return extractT<4>(b);   case 5: return extractT<5>(b);
+			case 6: return extractT<6>(b);   case 7: return extractT<7>(b);   case 8: return extractT<8>(b);
+			case 9: return extractT<9>(b);   case 10: return extractT<10>(b); case 11: return extractT<11>(b);
+			case 12: return extractT<12>(b); default: return extractT<13>(b);
 			}
 		}
 
@@ -90,8 +113,134 @@ namespace pattern
 			return o;
 		}();
 
+		// Zugmoeglichkeiten (eigene/Gegner) und potentielle Mobilitaet (freie Felder neben Gegner-/eigenen Steinen)
+		inline void extraFeatures(u64 P, u64 O, int* out) // out: 4 Plaetze
+		{
+			const u64 empty = ~(P | O);
+			const int mp = popcount(moves(P, O)), mo = popcount(moves(O, P));
+			out[0] = mp < MOBILITY_SIZE ? mp : MOBILITY_SIZE - 1;
+			out[1] = mo < MOBILITY_SIZE ? mo : MOBILITY_SIZE - 1;
+			if (EXTRA_FEATURES > 2)
+			{
+				out[2] = popcount(neighbours(O) & empty);
+				out[3] = popcount(neighbours(P) & empty);
+			}
+		}
+
 		constexpr char MAGIC[4] = { 'R', 'V', 'P', 'E' };
-		constexpr uint32_t VERSION = 1;
+		// Dateiversion = Modell (1: 11 Muster + Mobilitaet, sonst 2)
+		constexpr uint32_t VERSION = (PATTERNS == 11 && EXTRA_FEATURES == 2) ? 1 : 2;
+	}
+
+	void canonical(u64& P, u64& O)
+	{
+		u64 sp[SYMMETRIES], so[SYMMETRIES];
+		symmetries(P, sp);
+		symmetries(O, so);
+		for (int i = 1; i < SYMMETRIES; i++)
+			if (sp[i] < P || (sp[i] == P && so[i] < O)) { P = sp[i]; O = so[i]; }
+	}
+
+	// ---------------- inkrementelle Bewertung ----------------
+
+	namespace
+	{
+		struct SquareUpdate { uint16_t inst; uint16_t coef; };
+		constexpr int MAX_UPDATES = INSTANCES; // obere Grenze: jede Instanz enthaelt das Feld hoechstens einmal
+
+		// Fuer jedes Feld: welche Musterinstanzen es enthalten und mit welchem Stellenwert 3^j
+		struct UpdateTable
+		{
+			SquareUpdate u[64][MAX_UPDATES];
+			int n[64] = {};
+			UpdateTable()
+			{
+				for (int sq = 0; sq < 64; sq++)
+				{
+					u64 sym[SYMMETRIES];
+					symmetries(1ULL << sq, sym);
+					for (int p = 0; p < PATTERNS; p++)
+						for (int s = 0; s < SYMMETRIES; s++)
+							if (const unsigned bits = extract(sym[s], p))
+								u[sq][n[sq]++] = { (uint16_t)(p * SYMMETRIES + s), B3.v[bits] };
+				}
+			}
+		};
+		const UpdateTable UPDATES;
+
+		constexpr std::array<int, INSTANCES> INSTANCE_OFFSET = [] {
+			std::array<int, INSTANCES> o{};
+			for (int i = 0; i < INSTANCES; i++) o[i] = patternOffset(i / SYMMETRIES);
+			return o;
+		}();
+	}
+
+	void initIndices(u64 P, u64 O, uint16_t* idx)
+	{
+		u64 sp[SYMMETRIES], so[SYMMETRIES];
+		symmetries(P, sp);
+		symmetries(O, so);
+		for (int p = 0; p < PATTERNS; p++)
+			for (int s = 0; s < SYMMETRIES; s++)
+				idx[p * SYMMETRIES + s] = (uint16_t)(B3.v[extract(sp[s], p)] + 2 * B3.v[extract(so[s], p)]);
+	}
+
+	void applyMove(uint16_t* idx, int square, u64 flipped, bool rootMoves)
+	{
+		// gesetztes Feld: leer -> eigene Ziffer (1 = Wurzelspieler, 2 = Gegner)
+		const int n = UPDATES.n[square];
+		const SquareUpdate* u = UPDATES.u[square];
+		if (rootMoves)
+			for (int i = 0; i < n; i++) idx[u[i].inst] += u[i].coef;
+		else
+			for (int i = 0; i < n; i++) idx[u[i].inst] += 2 * u[i].coef;
+		// umgedrehte Steine: 2 -> 1 (Wurzelspieler zieht) bzw. 1 -> 2
+		for (; flipped; flipped &= flipped - 1)
+		{
+			const int sq = lsb(flipped);
+			const int m = UPDATES.n[sq];
+			const SquareUpdate* v = UPDATES.u[sq];
+			if (rootMoves)
+				for (int i = 0; i < m; i++) idx[v[i].inst] -= v[i].coef;
+			else
+				for (int i = 0; i < m; i++) idx[v[i].inst] += v[i].coef;
+		}
+	}
+
+	void Weights::prepare()
+	{
+		wOpp = w;
+		for (int ph = 0; ph < PHASES; ph++)
+		{
+			const int16_t* src = phase(ph);
+			int16_t* dst = wOpp.data() + (size_t)ph * WEIGHTS_PER_PHASE;
+			for (int p = 0; p < PATTERNS; p++)
+			{
+				const int size = pow3(PATTERN_CELLS[p]), off = patternOffset(p);
+				for (int i = 0; i < size; i++)
+				{
+					int swapped = 0;
+					for (int r = i, pw = 1; r; r /= 3, pw *= 3)
+						swapped += (r % 3 == 1 ? 2 : r % 3 == 2 ? 1 : 0) * pw;
+					dst[off + i] = src[off + swapped];
+				}
+			}
+		}
+	}
+
+	int Weights::evaluateIndexed(const uint16_t* idx, u64 P, u64 O, bool rootToMove) const
+	{
+		const size_t base = (size_t)phaseOf(P, O) * WEIGHTS_PER_PHASE;
+		const int16_t* t = (rootToMove ? w.data() : wOpp.data()) + base;
+		int sum = 0;
+		for (int i = 0; i < INSTANCES; i++)
+			sum += t[INSTANCE_OFFSET[i] + idx[i]];
+		int extra[4];
+		extraFeatures(P, O, extra);
+		const int16_t* te = w.data() + base; // Zusatzmerkmale zaehlen schon aus Sicht des Spielers am Zug
+		for (int i = 0; i < EXTRA_FEATURES; i++)
+			sum += te[EXTRA_OFFSET[i] + extra[i]];
+		return sum;
 	}
 
 	void features(u64 P, u64 O, uint32_t* out)
@@ -103,9 +252,10 @@ namespace pattern
 		for (int p = 0; p < PATTERNS; p++)
 			for (int s = 0; s < SYMMETRIES; s++)
 				out[k++] = OFFSETS[p] + B3.v[extract(sp[s], p)] + 2 * B3.v[extract(so[s], p)];
-		const int mp = popcount(moves(P, O)), mo = popcount(moves(O, P));
-		out[k++] = MOBILITY_OFFSET + (mp < MOBILITY_SIZE ? mp : MOBILITY_SIZE - 1);
-		out[k++] = MOBILITY_OFFSET + MOBILITY_SIZE + (mo < MOBILITY_SIZE ? mo : MOBILITY_SIZE - 1);
+		int extra[4];
+		extraFeatures(P, O, extra);
+		for (int i = 0; i < EXTRA_FEATURES; i++)
+			out[k++] = EXTRA_OFFSET[i] + extra[i];
 	}
 
 	Weights::Weights() : w((size_t)PHASES * WEIGHTS_PER_PHASE, 0) {}
@@ -117,15 +267,17 @@ namespace pattern
 		symmetries(P, sp);
 		symmetries(O, so);
 		int sum = 0;
-		for (int p = 0; p < PATTERNS; p++)
-		{
-			const int16_t* tp = t + OFFSETS[p];
-			for (int s = 0; s < SYMMETRIES; s++)
-				sum += tp[B3.v[extract(sp[s], p)] + 2 * B3.v[extract(so[s], p)]];
-		}
-		const int mp = popcount(moves(P, O)), mo = popcount(moves(O, P));
-		sum += t[MOBILITY_OFFSET + (mp < MOBILITY_SIZE ? mp : MOBILITY_SIZE - 1)];
-		sum += t[MOBILITY_OFFSET + MOBILITY_SIZE + (mo < MOBILITY_SIZE ? mo : MOBILITY_SIZE - 1)];
+		[&]<int... Ps>(std::integer_sequence<int, Ps...>) {
+			([&] {
+				const int16_t* tp = t + OFFSETS[Ps];
+				for (int s = 0; s < SYMMETRIES; s++)
+					sum += tp[B3.v[extractT<Ps>(sp[s])] + 2 * B3.v[extractT<Ps>(so[s])]];
+			}(), ...);
+		}(std::make_integer_sequence<int, PATTERNS>{});
+		int extra[4];
+		extraFeatures(P, O, extra);
+		for (int i = 0; i < EXTRA_FEATURES; i++)
+			sum += t[EXTRA_OFFSET[i] + extra[i]];
 		return sum;
 	}
 
@@ -153,7 +305,7 @@ namespace pattern
 
 	bool Weights::loadFromMemory(const char* data, size_t size, std::string* error)
 	{
-		auto fail = [&](const char* msg) { if (error) *error = msg; return false; };
+		auto fail = [&](const std::string& msg) { if (error) *error = msg; return false; };
 		size_t pos = 0;
 		auto read = [&](void* dst, size_t n) {
 			if (pos + n > size) return false;
@@ -165,8 +317,10 @@ namespace pattern
 		uint32_t head[6];
 		if (!read(magic, 4) || std::memcmp(magic, MAGIC, 4) != 0) return fail("keine Reversi-Gewichtsdatei");
 		if (!read(head, sizeof head)) return fail("Datei zu kurz");
-		if (head[0] != VERSION || head[1] != PHASES || head[2] != WEIGHTS_PER_PHASE || head[3] != SCALE)
-			return fail("Gewichtsdatei passt nicht zu dieser Programmversion");
+		if (head[0] != VERSION)
+			return fail("Gewichtsdatei von einem anderen Modell (Version " + std::to_string(head[0]) + ") - bitte neu trainieren");
+		if (head[1] != PHASES || head[2] != WEIGHTS_PER_PHASE || head[3] != SCALE)
+			return fail("Gewichtsdatei passt nicht zu dieser Programmversion - bitte neu trainieren");
 		ProbCutFit pc[3][9];
 		for (auto& row : pc)
 			for (ProbCutFit& pf : row)
@@ -183,6 +337,7 @@ namespace pattern
 		std::memcpy(probCut, pc, sizeof pc);
 		hasProbCut = head[4] != 0;
 		info = inf;
+		prepare();
 		return true;
 	}
 
