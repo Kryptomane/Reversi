@@ -111,6 +111,25 @@ void MatchPanel::fillLevels()
 	filling = false;
 }
 
+// Nach einem Training gibt es die vorherigen Gewichte (data/reversi_eval_prev.bin) als eigenen Gegner.
+void MatchPanel::setPreviousAvailable(bool available)
+{
+	const int idx = opponentBox->findData(2);
+	if (available && idx < 0)
+	{
+		opponentBox->addItem(QStringLiteral("SpeedyPower (vorher)"), 2);
+		if (QSettings().value("matchOpponentType").toInt() == 2)
+			opponentBox->setCurrentIndex(opponentBox->findData(2));
+	}
+	else if (!available && idx >= 0)
+		opponentBox->removeItem(idx);
+}
+
+bool MatchPanel::usesPreviousWeights() const
+{
+	return opponentBox->currentData().toInt() == 2;
+}
+
 bool MatchPanel::isEgaroucid() const
 {
 	return opponentBox->currentData().toInt() == 0;
@@ -123,13 +142,16 @@ int MatchPanel::opponentLevel() const
 
 QString MatchPanel::opponentName() const
 {
-	return isEgaroucid() ? QStringLiteral("Egaroucid ") + QString::number(egLevel)
-	                     : QStringLiteral("SpeedyPower ") + QString::number(speedyLevel);
+	if (isEgaroucid())
+		return QStringLiteral("Egaroucid ") + QString::number(egLevel);
+	return (usesPreviousWeights() ? QStringLiteral("SpeedyPower vorher ") : QStringLiteral("SpeedyPower ")) + QString::number(speedyLevel);
 }
 
 QString MatchPanel::opponentShortName() const
 {
-	return isEgaroucid() ? QStringLiteral("Ega ") + QString::number(egLevel) : QStringLiteral("SP ") + QString::number(speedyLevel);
+	if (isEgaroucid())
+		return QStringLiteral("Ega ") + QString::number(egLevel);
+	return (usesPreviousWeights() ? QStringLiteral("SPv ") : QStringLiteral("SP ")) + QString::number(speedyLevel);
 }
 
 int MatchPanel::egaroucidLevel() const

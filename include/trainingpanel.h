@@ -12,6 +12,7 @@
 
 class QLabel;
 class QPushButton;
+class QComboBox;
 namespace trainer { struct Report; }
 
 class TrainingPanel : public QWidget
@@ -38,6 +39,7 @@ private:
 
 	QString dataRoot, outputPath, logPath;
 	QPushButton* button;
+	QComboBox* modelBox;
 	QLabel* status;
 	std::thread worker;
 	std::atomic<bool> stopFlag{ false };

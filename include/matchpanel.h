@@ -26,6 +26,8 @@ public:
 	bool randomOpening() const;
 	int egaroucidLevel() const;
 	int opponentLevel() const;          // Reversi-Stufe des Gegners, 0 = Egaroucid
+	bool usesPreviousWeights() const;   // Gegner "SpeedyPower (vorher)": vorherige Gewichte (Vergleich nach Training)
+	void setPreviousAvailable(bool available);
 	QString opponentName() const;       // "SpeedyPower 9" bzw. "Egaroucid 11"
 	QString opponentShortName() const;  // "SP 9" bzw. "Ega 11" (Steinstand oben)
 

@@ -194,6 +194,7 @@ private:
 	int matchGameIndex = 0;                 // gerade = neue Eroeffnung, Reversi Schwarz; ungerade = Farben getauscht
 	QElapsedTimer lastMoveClock;
 	QString weightsInfo;           // Beschreibung der geladenen Gewichte (leer = keine)
+	std::shared_ptr<const pattern::Weights> previousWeights; // vor dem letzten Training (Vergleich im Match)
 	Color myColor = Color::Black;  // eigene Farbe in der Bluetooth-Partie
 	bool undoAsked = false;        // Rueckfrage "Zug zuruecknehmen" laeuft -> eigene Zuege gesperrt
 	bool newGameAsked = false;     // Rueckfrage "Neues Spiel" laeuft

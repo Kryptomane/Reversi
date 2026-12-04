@@ -3,10 +3,10 @@
 #include "messageoverlay.h"
 #include "bluetoothlink.h"
 #include "bluetoothlobby.h"
+#include "matchpanel.h"      // PC gegen PC: ueberall uebersetzt, angelegt nur am Desktop (sonst matchPanel == nullptr)
+#include "egaroucidplayer.h"
 #ifndef Q_OS_ANDROID
 #include "trainingpanel.h"
-#include "matchpanel.h"
-#include "egaroucidplayer.h"
 #endif
 #include <QApplication>
 #include <QCloseEvent>
@@ -318,6 +318,8 @@ void ReversiGui::startSearch(SearchKind kind)
 	{
 		eng = &ai2;
 		s = engine::levelSettings(matchPanel->opponentLevel());
+		if (matchPanel->usesPreviousWeights() && s.patternEval && previousWeights)
+			s.weights = previousWeights; // gleiche Stufe, aber mit den Gewichten vor dem letzten Training
 	}
 	const int forPosition = positionId;
 	s.onProgress = [this, forPosition, kind](const engine::Result& r) { // laeuft im Such-Thread
@@ -915,6 +917,20 @@ void ReversiGui::loadPatternWeights()
 	});
 	if (!bookOk)
 		engine::setOpeningBook(nullptr);
+	previousWeights.reset();
+#if !defined(Q_OS_ANDROID) && defined(REVERSI_SOURCE_DIR)
+	QFile prev(QStringLiteral(REVERSI_SOURCE_DIR "/data/reversi_eval_prev.bin"));
+	if (prev.open(QIODevice::ReadOnly))
+	{
+		const QByteArray bytes = prev.readAll();
+		auto w = std::make_shared<pattern::Weights>();
+		std::string err;
+		if (w->loadFromMemory(bytes.constData(), (size_t)bytes.size(), &err))
+			previousWeights = w;
+	}
+#endif
+	if (matchPanel)
+		matchPanel->setPreviousAvailable(previousWeights != nullptr);
 }
 
 // Wechsel zwischen PC- und Zwei-Spieler-Modus: die laufende Partie geht einfach weiter.

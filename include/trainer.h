@@ -7,7 +7,9 @@
 //                      Wert = Endergebnis der Partie (Ordner ohne Zahl, z. B. Egaroucid_Transcript: 20 uebersprungen)
 // Je Spielphase werden bis zu positionsPerPhase Stellungen genommen, die Gewichte per Adam gelernt
 // (2 % der Daten zur Kontrolle zurueckgehalten), danach ProbCut fuer die neue Bewertung kalibriert.
-// Aus den bewerteten Stellungen der ersten Zuege (bis 15 Steine) entsteht zusaetzlich das Eroeffnungsbuch.
+// Aus den bewerteten Stellungen der ersten Zuege (bis 13 Steine) entsteht zusaetzlich das Eroeffnungsbuch.
+// Abgebrochen wird je Phase, wenn der Fehler auf den sauberen Kontrollwerten (bewertete Stellungen) nicht mehr
+// sinkt; dieser Fehler ("fehler_sauber" im Log) ist der Vergleichswert zwischen Trainingslaeufen.
 
 #include "patterneval.h"
 #include "openingbook.h"
@@ -22,7 +24,8 @@ namespace trainer
 		std::string dataRoot;            // Ordner mit den Egaroucid_Train_Data*-Ordnern
 		std::string outputPath;          // Ziel der Gewichtsdatei
 		std::string bookPath;            // Ziel des Eroeffnungsbuchs (leer = reversi_book.bin neben outputPath)
-		int positionsPerPhase = 2000000; // je Phase (2 Steine); ~25 Byte RAM je Stellung (2 Mio -> ~1,5 GB)
+		int model = pattern::SMALL_MODEL; // Modell der Bewertung (pattern::findModel)
+		int positionsPerPhase = 2000000; // je Phase (2 Steine); ~18 Byte RAM je Stellung (2 Mio -> ~1,1 GB)
 		int maxEpochs = 40;              // Durchlaeufe je Phase (bricht frueher ab, wenn nichts mehr besser wird)
 		double learningRate = 0.02;      // Adam-Schrittweite in Steinen
 		int threads = 0;                 // 0 = alle Kerne
@@ -40,6 +43,7 @@ namespace trainer
 		std::string message;
 		long long positions = 0;
 		double validationMae = 0; // mittlerer Fehler in Steinen (Kontrolldaten, alle Phasen)
+		double cleanMae = 0;      // nur auf bewerteten Stellungen (vergleichbar zwischen Laeufen)
 		double seconds = 0;
 	};
 

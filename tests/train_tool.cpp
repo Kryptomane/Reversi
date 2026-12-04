@@ -1,4 +1,4 @@
-// Training ohne Oberflaeche: train_tool <Datenordner> <Ausgabe.bin> [Stellungen/Phase] [Kalibrier-Tiefe] [Threads] [max. Dateien]
+// Training ohne Oberflaeche (Modell per Umgebungsvariable REVERSI_MODEL=1|3): train_tool <Datenordner> <Ausgabe.bin> [Stellungen/Phase] [Kalibrier-Tiefe] [Threads] [max. Dateien]
 #include "trainer.h"
 #include <chrono>
 #include <cstdio>
@@ -20,6 +20,7 @@ int main(int argc, char** argv)
 	if (argc > 5) o.threads = std::atoi(argv[5]);
 	if (argc > 6) o.maxFilesPerSource = std::atoi(argv[6]);
 	if (const char* lr = std::getenv("REVERSI_LR")) o.learningRate = std::atof(lr);
+	if (const char* m = std::getenv("REVERSI_MODEL")) o.model = std::atoi(m);
 	if (const char* cp = std::getenv("REVERSI_CALPOS")) o.calibrationPositions = std::atoi(cp);
 	if (const char* ep = std::getenv("REVERSI_EPOCHS")) o.maxEpochs = std::atoi(ep);
 	const auto t0 = std::chrono::steady_clock::now();

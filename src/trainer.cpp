@@ -31,6 +31,7 @@ namespace trainer
 		constexpr int PATIENCE = 3;            // Epochen ohne Verbesserung bis zum Abbruch
 		constexpr int FIRST_PHASE = 10;        // Start in der Mitte (viele Daten), dann nach aussen
 		constexpr int MIN_SAMPLES = 2000;
+		constexpr size_t MIN_CLEAN_VALIDATION = 500; // genug saubere Kontrollwerte -> danach wird abgebrochen
 		// Partien ohne Ordner <N>: Zahl der Zufallszuege unbekannt (Egaroucid_Transcript: 10..19) -> 20 ueberspringen
 		constexpr int UNKNOWN_SKIP = 20;
 		// Egaroucid hat die ersten Zuege per Negamax durchgerechnet (Stufe 17). Bis 13 Steine sind alle
@@ -66,8 +67,10 @@ namespace trainer
 		{
 			std::vector<u64> P, O;
 			std::vector<int8_t> y;
+			std::vector<uint8_t> clean; // 1 = bewertete Stellung (exakt bzw. Stufe-17-Selbstspiel), 0 = aus Partien
 			long long seen = 0;
 		};
+
 
 		struct DataFile
 		{
@@ -100,21 +103,21 @@ namespace trainer
 
 			bool full(int phase) const { return (long long)data[phase].y.size() >= o.positionsPerPhase; }
 
-			void add(u64 P, u64 O, int label, bool reservoir)
+			void add(u64 P, u64 O, int label, bool reservoir, bool clean)
 			{
 				PhaseData& d = data[phaseOf(P, O)];
 				d.seen++;
 				label = std::clamp(label, -64, 64);
 				if ((long long)d.y.size() < o.positionsPerPhase)
 				{
-					d.P.push_back(P); d.O.push_back(O); d.y.push_back((int8_t)label);
+					d.P.push_back(P); d.O.push_back(O); d.y.push_back((int8_t)label); d.clean.push_back(clean ? 1 : 0);
 				}
 				else if (reservoir) // gleichmaessige Stichprobe aus allen gelesenen Stellungen
 				{
 					const u64 r = rng() % (u64)d.seen;
 					if (r < (u64)o.positionsPerPhase)
 					{
-						d.P[r] = P; d.O[r] = O; d.y[r] = (int8_t)label;
+						d.P[r] = P; d.O[r] = O; d.y[r] = (int8_t)label; d.clean[r] = clean ? 1 : 0;
 					}
 				}
 			}
@@ -138,7 +141,8 @@ namespace trainer
 			void shuffleAll();
 
 			// Training
-			bool trainPhase(int phase, std::vector<float>& w, Weights& out, double& mae, size_t& nVal);
+			struct PhaseResult { double mae = 0, cleanMae = 0; size_t nVal = 0, cleanVal = 0; };
+			bool trainPhase(int phase, std::vector<float>& w, Weights& out, PhaseResult& res);
 			void calibrateProbCut(Weights& wts);
 		};
 
@@ -222,7 +226,7 @@ namespace trainer
 				const int label = std::atoi(l + 65);
 				if (popcount(P | O) <= BOOK_MAX_DISCS)
 					bookEntries.push_back({ P, O, (int8_t)std::clamp(label, -64, 64) });
-				add(P, O, label, true);
+				add(P, O, label, true, true);
 				n++;
 			}
 			return n;
@@ -274,7 +278,7 @@ namespace trainer
 				for (const Rec& rc : recs)
 				{
 					if (full(phaseOf(rc.P, rc.O))) continue;
-					add(rc.P, rc.O, rc.black ? d : -d, false);
+					add(rc.P, rc.O, rc.black ? d : -d, false, false);
 					n++;
 				}
 			}
@@ -422,59 +426,64 @@ namespace trainer
 				{
 					const size_t j = rng() % i;
 					std::swap(d.P[i - 1], d.P[j]); std::swap(d.O[i - 1], d.O[j]); std::swap(d.y[i - 1], d.y[j]);
+					std::swap(d.clean[i - 1], d.clean[j]);
 				}
 		}
 
 		// ---------------- Training einer Phase ----------------
+		// Merkmale werden je Durchlauf neu berechnet (spart viel Speicher; das grosse Modell hat 132 je Stellung).
+		// Abgebrochen wird, wenn der Fehler auf den sauberen Kontrollwerten (bewertete Stellungen, nicht
+		// Partieergebnisse) nicht mehr sinkt; dieser Fehler ist ueber Trainingslaeufe hinweg vergleichbar.
 
-		bool Run::trainPhase(int phase, std::vector<float>& w, Weights& out, double& maeOut, size_t& nValOut)
+		bool Run::trainPhase(int phase, std::vector<float>& w, Weights& out, PhaseResult& res)
 		{
 			const PhaseData& d = data[phase];
+			const Model& model = out.model();
+			const int F = model.features;
 			const size_t n = d.y.size();
 			const size_t nVal = n >= 100 ? n / VALIDATION_EVERY : 0;
 			const size_t nTrain = n - nVal;
-			nValOut = nVal;
-			maeOut = 0;
+			res = PhaseResult();
+			res.nVal = nVal;
 
 			if (n >= MIN_SAMPLES)
 			{
-				// Merkmale einmal ausrechnen: je Stellung FEATURES Indizes relativ zum Muster (passen in 16 Bit)
-				uint32_t slotOffset[FEATURES];
-				for (int i = 0; i < FEATURES; i++)
-					slotOffset[i] = i < PATTERNS * SYMMETRIES ? patternOffset(i / SYMMETRIES)
-					              : EXTRA_OFFSET[i - PATTERNS * SYMMETRIES];
-				std::vector<uint16_t> F(n * FEATURES);
-				parallelFor(threads, n, [&](size_t b, size_t e, int) {
-					uint32_t f[FEATURES];
-					for (size_t k = b; k < e; k++)
-					{
-						features(d.P[k], d.O[k], f);
-						for (int i = 0; i < FEATURES; i++) F[k * FEATURES + i] = (uint16_t)(f[i] - slotOffset[i]);
-					}
-				});
-				auto predict = [&](size_t k, const float* wt) {
-					const uint16_t* fk = &F[k * FEATURES];
+				auto predict = [&](size_t k, const float* wt, uint32_t* f) {
+					out.features(d.P[k], d.O[k], f);
 					float s = 0;
-					for (int i = 0; i < FEATURES; i++) s += wt[slotOffset[i] + fk[i]];
+					for (int i = 0; i < F; i++) s += wt[f[i]];
 					return s;
 				};
-				auto validate = [&](const float* wt, double& mse) {
-					double se = 0, ae = 0;
-					for (size_t k = nTrain; k < n; k++)
-					{
-						const double r = predict(k, wt) - d.y[k];
-						se += r * r; ae += std::abs(r);
-					}
-					mse = nVal ? se / nVal : 0;
-					return nVal ? ae / nVal : 0.0;
+				size_t cleanVal = 0;
+				for (size_t k = nTrain; k < n; k++) cleanVal += d.clean[k];
+				const bool judgeClean = cleanVal >= MIN_CLEAN_VALIDATION;
+				struct Val { double mae = 0, cleanMae = 0, judge = 0; };
+				auto validate = [&](const float* wt) {
+					std::vector<double> ae(threads, 0), se(threads, 0), aeC(threads, 0), seC(threads, 0);
+					parallelFor(threads, nVal, [&](size_t b, size_t e, int t) {
+						uint32_t f[MAX_FEATURES];
+						for (size_t k = nTrain + b; k < nTrain + e; k++)
+						{
+							const double r = predict(k, wt, f) - d.y[k];
+							ae[t] += std::abs(r); se[t] += r * r;
+							if (d.clean[k]) { aeC[t] += std::abs(r); seC[t] += r * r; }
+						}
+					});
+					Val v;
+					double a = 0, q = 0, aC = 0, qC = 0;
+					for (int t = 0; t < threads; t++) { a += ae[t]; q += se[t]; aC += aeC[t]; qC += seC[t]; }
+					v.mae = nVal ? a / nVal : 0;
+					v.cleanMae = cleanVal ? aC / cleanVal : 0;
+					v.judge = judgeClean ? qC / cleanVal : (nVal ? q / nVal : 0);
+					return v;
 				};
 
-				const size_t W = WEIGHTS_PER_PHASE;
+				const size_t W = model.weightsPerPhase;
 				const float lr = (float)o.learningRate;
 				std::vector<float> m(W, 0), v(W, 0), best = w;
 				std::vector<std::vector<float>> grad(threads, std::vector<float>(W, 0));
-				double bestMse, bestMae = validate(w.data(), bestMse);
-				const double startMae = bestMae;
+				Val bestVal = validate(w.data());
+				const double startMae = bestVal.mae;
 				int worse = 0, step = 0, epochs = 0;
 				const size_t batch = std::min<size_t>(BATCH, nTrain);
 				const size_t batches = (nTrain + batch - 1) / batch;
@@ -492,11 +501,11 @@ namespace trainer
 						const float scale = 1.0f / (float)(b1 - b0);
 						parallelFor(threads, b1 - b0, [&](size_t b, size_t e, int t) {
 							float* g = grad[t].data();
+							uint32_t f[MAX_FEATURES];
 							for (size_t k = b0 + b; k < b0 + e; k++)
 							{
-								const float r = (predict(k, w.data()) - d.y[k]) * scale;
-								const uint16_t* fk = &F[k * FEATURES];
-								for (int i = 0; i < FEATURES; i++) g[slotOffset[i] + fk[i]] += r;
+								const float r = (predict(k, w.data(), f) - d.y[k]) * scale;
+								for (int i = 0; i < F; i++) g[f[i]] += r;
 							}
 						});
 						step++;
@@ -513,22 +522,24 @@ namespace trainer
 						});
 					}
 					epochs++;
-					double mse;
-					const double mae = validate(w.data(), mse);
-					if (mse < bestMse - 1e-4) { bestMse = mse; bestMae = mae; best = w; worse = 0; }
+					const Val val = validate(w.data());
+					if (val.judge < bestVal.judge - 1e-4) { bestVal = val; best = w; worse = 0; }
 					else worse++;
 				}
 				w = best;
-				maeOut = bestMae;
+				res.mae = bestVal.mae;
+				res.cleanMae = bestVal.cleanMae;
+				res.cleanVal = cleanVal;
 				log("Phase " + std::to_string(phase) + " (" + std::to_string(4 + 2 * phase) + "-" + std::to_string(5 + 2 * phase)
 				    + " Steine): " + std::to_string(nTrain) + " Stellungen, " + std::to_string(epochs) + " Epochen, Fehler "
-				    + fmt(startMae, 2) + " -> " + fmt(bestMae, 2) + " Steine (" + fmt(elapsed(), 0) + " s)");
+				    + fmt(startMae, 2) + " -> " + fmt(bestVal.mae, 2) + " Steine, sauber " + fmt(bestVal.cleanMae, 2)
+				    + " (" + std::to_string(cleanVal) + ") (" + fmt(elapsed(), 0) + " s)");
 			}
 			else
 				log("Phase " + std::to_string(phase) + ": nur " + std::to_string(n) + " Stellungen -> Gewichte der Nachbarphase");
 
 			int16_t* q = out.phase(phase);
-			for (size_t j = 0; j < (size_t)WEIGHTS_PER_PHASE; j++)
+			for (size_t j = 0; j < (size_t)model.weightsPerPhase; j++)
 				q[j] = (int16_t)std::clamp((long)std::lround(w[j] * SCALE), -32000L, 32000L);
 			return true;
 		}
@@ -660,10 +671,12 @@ namespace trainer
 			shuffleAll();
 			for (const PhaseData& d : data) rep.positions += (long long)d.y.size();
 
-			auto wts = std::make_unique<Weights>();
-			std::vector<float> w(WEIGHTS_PER_PHASE, 0.0f), wMid;
-			double maeSum = 0;
-			size_t valSum = 0;
+			auto wts = std::make_unique<Weights>(o.model);
+			log("MODELL " + std::to_string(wts->model().id) + " " + wts->model().name + " gewichte_je_phase="
+			    + std::to_string(wts->model().weightsPerPhase) + " merkmale=" + std::to_string(wts->model().features));
+			std::vector<float> w(wts->model().weightsPerPhase, 0.0f), wMid;
+			double maeSum = 0, cleanSum = 0;
+			size_t valSum = 0, cleanValSum = 0;
 			int doneCount = 0;
 			// Mitte -> Ende, dann Mitte -> Anfang; jede Phase startet mit den Gewichten der Nachbarphase
 			std::vector<int> order;
@@ -672,20 +685,24 @@ namespace trainer
 			for (int p : order)
 			{
 				if (p == FIRST_PHASE - 1) w = wMid;
-				double mae; size_t nVal;
+				PhaseResult pr;
 				progress(0.25 + 0.6 * doneCount / PHASES, "Trainiere Phase " + std::to_string(p) + " (" + std::to_string(++doneCount) + "/" + std::to_string(PHASES) + ")");
-				if (!trainPhase(p, w, *wts, mae, nVal))
+				if (!trainPhase(p, w, *wts, pr))
 				{
 					rep.message = "abgebrochen";
 					rep.seconds = elapsed();
 					return rep;
 				}
 				if (p == FIRST_PHASE) wMid = w;
-				maeSum += mae * nVal;
-				valSum += nVal;
+				maeSum += pr.mae * pr.nVal;
+				valSum += pr.nVal;
+				cleanSum += pr.cleanMae * pr.cleanVal;
+				cleanValSum += pr.cleanVal;
 			}
+			const double cleanMae = cleanValSum ? cleanSum / cleanValSum : 0;
 			rep.validationMae = valSum ? maeSum / valSum : 0;
-			log("Mittlerer Fehler (Kontrolldaten): " + fmt(rep.validationMae, 2) + " Steine");
+			rep.cleanMae = cleanMae;
+			log("Mittlerer Fehler (Kontrolldaten): " + fmt(rep.validationMae, 2) + " Steine, auf sauberen Werten " + fmt(cleanMae, 2));
 
 			calibrateProbCut(*wts);
 			if (stopped()) { rep.message = "abgebrochen"; rep.seconds = elapsed(); return rep; }
@@ -694,12 +711,19 @@ namespace trainer
 			char date[32];
 			std::strftime(date, sizeof date, "%Y-%m-%d %H:%M", std::localtime(&now));
 			wts->info = std::string("Training ") + date + ", " + std::to_string(rep.positions) + " Stellungen, Fehler "
-			          + fmt(rep.validationMae, 2) + " Steine, Daten: Egaroucid (Takuto Yamana)";
+			          + fmt(cleanMae, 2) + " Steine (saubere Werte), Modell " + wts->model().name + ", Daten: Egaroucid (Takuto Yamana)";
 
 			std::error_code ec;
 			const fs::path outPath(o.outputPath);
 			if (outPath.has_parent_path()) fs::create_directories(outPath.parent_path(), ec);
 			const std::string tmp = o.outputPath + ".tmp";
+			// bisherige Gewichte aufheben: als Gegner "SpeedyPower (vorherige)" im Match PC gegen PC
+			if (fs::exists(outPath))
+			{
+				const fs::path prev = outPath.parent_path() / (outPath.stem().string() + "_prev" + outPath.extension().string());
+				fs::copy_file(outPath, prev, fs::copy_options::overwrite_existing, ec);
+				if (!ec) log("Vorherige Gewichte gesichert: " + prev.string());
+			}
 			std::string err;
 			if (!wts->save(tmp, &err)) { rep.message = err; rep.seconds = elapsed(); return rep; }
 			fs::rename(tmp, outPath, ec);
@@ -710,7 +734,8 @@ namespace trainer
 			rep.message = "fertig: " + o.outputPath;
 			log("Gespeichert: " + o.outputPath + " (" + fmt(rep.seconds / 60, 1) + " min)");
 			log("ERGEBNIS fehler=" + fmt(rep.validationMae, 3) + " stellungen=" + std::to_string(rep.positions) + " threads="
-			    + std::to_string(threads) + " je_phase=" + std::to_string(o.positionsPerPhase) + " dauer_s=" + fmt(rep.seconds, 0));
+			    + std::to_string(threads) + " je_phase=" + std::to_string(o.positionsPerPhase) + " dauer_s=" + fmt(rep.seconds, 0)
+			    + " fehler_sauber=" + fmt(cleanMae, 3) + " saubere_kontrolle=" + std::to_string(cleanValSum) + " modell=" + std::to_string(wts->model().id));
 			progress(1.0, "fertig");
 			return rep;
 		}

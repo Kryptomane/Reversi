@@ -49,4 +49,5 @@ EgaroucidConsole_*/
 data/training.log
 data/matches.log
 data/matches.jsonl
+data/reversi_eval_prev.bin
 data/*.tmp

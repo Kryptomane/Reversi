@@ -136,6 +136,7 @@ namespace engine
 		// searchFrom am Zug war. Im exakten Endspiel (Tiefe >= freie Felder) wird nie bewertet -> nicht gepflegt.
 		static constexpr int MAX_PLY = 64;
 		bool incremental = false;
+		size_t indexBytes = 0; // so viele Bytes der Indizes nutzt das Modell
 		int ply = 0;
 		bool rootToMove = true;
 		pattern::Indices fidx[MAX_PLY];
@@ -144,6 +145,8 @@ namespace engine
 			: e(eng), checkTime(ct), phaseStop(ps), orderingNoise(noise)
 		{
 			incremental = e.pw && e.pw->prepared();
+			if (incremental)
+				indexBytes = sizeof(uint16_t) * e.pw->model().instances;
 		}
 
 		// Einstieg von aussen (Wurzel, Helfer): Indizes fuer diese Stellung neu aufbauen.
@@ -152,7 +155,7 @@ namespace engine
 			ply = 0;
 			rootToMove = true;
 			if (incremental)
-				pattern::initIndices(P, O, fidx[0]);
+				e.pw->initIndices(P, O, fidx[0]);
 			return negamax(P, O, depth, alpha, beta, false);
 		}
 		~Searcher() { e.nodes += nodes; }
@@ -343,8 +346,8 @@ namespace engine
 				const u64 f = depth >= MOBILITY_ORDER_DEPTH ? list.flip[i] : flips(P, O, m);
 				if (track)
 				{
-					std::memcpy(fidx[ply + 1], fidx[ply], sizeof fidx[0]);
-					pattern::applyMove(fidx[ply + 1], list.sq[i], f, rootToMove);
+					std::memcpy(fidx[ply + 1], fidx[ply], indexBytes);
+					e.pw->applyMove(fidx[ply + 1], list.sq[i], f, rootToMove);
 				}
 				ply++;
 				rootToMove = !rootToMove;
@@ -675,9 +678,9 @@ namespace engine
 			{ 15,   0, 20, 20, false, false, false },  //  8 Meister
 			{ 21,   0, 24, 30, true,  false, true  },  //  9 Grossmeister: klassische Bewertung, so tief wie in 30 s
 			                                           //    moeglich (Ziel 21; jede Tiefe mehr kostet ~2,7x Zeit)
-			{ 23,   0, 25, 40, true,  true,  false },  // 10 Weltklasse: gelernte Muster-Bewertung (Egaroucid-Daten);
-			                                           //    ProbCut schneidet viel mehr + schnelle Suche -> Tiefe 23,
-			                                           //    perfektes Endspiel ab 25 freien Feldern
+			{ 22,   0, 24, 40, true,  true,  false },  // 10 Weltklasse: gelernte Muster-Bewertung (Egaroucid-Daten);
+			                                           //    Tiefe 23 / Endspiel 25 war gegen Egaroucid 16 nicht messbar
+			                                           //    staerker (31 Partien), aber doppelt so langsam
 		};
 
 		// Ab 22 freien Feldern auch die genaue Steindifferenz rechnen (PC < 1 s). Ohne das spielte eine

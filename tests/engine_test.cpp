@@ -215,33 +215,37 @@ static u64 transformRef(u64 b, int k)
 	return r;
 }
 
-static std::shared_ptr<pattern::Weights> randomWeights()
+static std::shared_ptr<pattern::Weights> randomWeights(int model = pattern::SMALL_MODEL)
 {
-	auto w = std::make_shared<pattern::Weights>();
+	auto w = std::make_shared<pattern::Weights>(model);
 	std::mt19937 r(99);
 	for (int p = 0; p < pattern::PHASES; p++)
-		for (int j = 0; j < pattern::WEIGHTS_PER_PHASE; j++)
+		for (int j = 0; j < w->model().weightsPerPhase; j++)
 			w->phase(p)[j] = (int16_t)((int)(r() % 401) - 200);
 	return w;
 }
 
 static void testPatternSymmetry()
 {
-	auto w = randomWeights();
 	bool ok = true;
-	for (int discs = 8; discs <= 60 && ok; discs += 4)
-		for (const auto& p : samplePositions(discs, 20, 500 + discs))
-		{
-			const int v = w->evaluate(p.P, p.O);
-			for (int k = 1; k < 8; k++)
-				ok &= w->evaluate(transformRef(p.P, k), transformRef(p.O, k)) == v;
-		}
-	check(ok, "Muster-Bewertung: gleich in allen 8 Spiegelungen");
+	for (int model : { pattern::SMALL_MODEL, pattern::LARGE_MODEL })
+	{
+		auto w = randomWeights(model);
+		ok &= w->model().id == model;
+		for (int discs = 8; discs <= 60 && ok; discs += 4)
+			for (const auto& p : samplePositions(discs, 20, 500 + discs))
+			{
+				const int v = w->evaluate(p.P, p.O);
+				for (int k = 1; k < 8; k++)
+					ok &= w->evaluate(transformRef(p.P, k), transformRef(p.O, k)) == v;
+			}
+	}
+	check(ok, "Muster-Bewertung: gleich in allen 8 Spiegelungen (Modell 1 und 3)");
 }
 
 static void testPatternFile()
 {
-	auto w = randomWeights();
+	auto w = randomWeights(pattern::LARGE_MODEL);
 	w->hasProbCut = true;
 	w->probCut[1][3] = { 1.1f, -2.0f, 77.0f };
 	w->info = "Test";
@@ -251,7 +255,7 @@ static void testPatternFile()
 	bool ok = w->save(path, &err) && l.load(path, &err);
 	for (const auto& p : samplePositions(30, 50, 77))
 		ok &= ok && l.evaluate(p.P, p.O) == w->evaluate(p.P, p.O);
-	ok &= l.hasProbCut && l.probCut[1][3].sigma == 77.0f && l.info == "Test";
+	ok &= l.hasProbCut && l.probCut[1][3].sigma == 77.0f && l.info == "Test" && l.model().id == pattern::LARGE_MODEL;
 	pattern::Weights bad;
 	ok &= !bad.loadFromMemory("XXXX", 4);
 	std::filesystem::remove(path);
@@ -287,14 +291,16 @@ static void testIncrementalEval()
 {
 	// Inkrementelle Bewertung (vorbereitete Gewichte) muss exakt wie die volle rechnen: gleiche Zuege,
 	// Werte und Knotenzahlen. Die Kopie ohne prepare() rechnet voll.
-	auto inc = randomWeights();
-	inc->prepare();
-	auto full = std::make_shared<pattern::Weights>();
-	for (int p = 0; p < pattern::PHASES; p++)
-		std::copy(inc->phase(p), inc->phase(p) + pattern::WEIGHTS_PER_PHASE, full->phase(p));
-	bool ok = inc->prepared() && !full->prepared();
-	for (const auto& p : samplePositions(24, 6, 55))
+	bool ok = true;
+	for (int model : { pattern::SMALL_MODEL, pattern::LARGE_MODEL })
+	for (const auto& p : samplePositions(24, 4, 55))
 	{
+		auto inc = randomWeights(model);
+		inc->prepare();
+		auto full = std::make_shared<pattern::Weights>(model);
+		for (int ph = 0; ph < pattern::PHASES; ph++)
+			std::copy(inc->phase(ph), inc->phase(ph) + inc->model().weightsPerPhase, full->phase(ph));
+		ok &= inc->prepared() && !full->prepared();
 		engine::Engine a(18), b(18);
 		engine::Settings s;
 		s.maxDepth = 8;
@@ -308,7 +314,7 @@ static void testIncrementalEval()
 		const engine::Result rf = b.search(p.P, p.O, s);
 		ok &= ri.move == rf.move && ri.score == rf.score && ri.nodes == rf.nodes;
 	}
-	check(ok, "Muster-Bewertung: inkrementell == voll (Zug, Wert, Knoten)");
+	check(ok, "Muster-Bewertung: inkrementell == voll (Zug, Wert, Knoten; Modell 1 und 3)");
 }
 
 static void testOpeningBook()

@@ -23,10 +23,7 @@ set(ENGINE_SOURCES
 # Desktop (x86-64): AVX2/BMI2/POPCNT nutzen (Haswell 2013 und neuer), gemessen ~12 % schneller.
 # Auf sehr alten CPUs abschalten: -DREVERSI_AVX2=OFF
 option(REVERSI_AVX2 "Desktop-Build mit AVX2" ON)
-# Gelernte Bewertung: Modell 1 (11 Muster, schnell) oder 2 (14 Muster + potentielle Mobilitaet, genauer, langsamer).
-# Nach einem Wechsel neu trainieren (die Gewichtsdatei passt nur zu ihrem Modell).
-set(REVERSI_EVAL_MODEL 1 CACHE STRING "Modell der gelernten Bewertung (1 oder 2)")
-add_compile_definitions(REVERSI_EVAL_MODEL=${REVERSI_EVAL_MODEL})
+
 set(REVERSI_X86_DESKTOP OFF)
 if(NOT ANDROID AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|amd64")
     set(REVERSI_X86_DESKTOP ON)
@@ -47,6 +44,8 @@ qt_add_executable(reversi WIN32
     src/checkboxstyle.cpp
     src/bluetoothlink.cpp
     src/bluetoothlobby.cpp
+    src/matchpanel.cpp
+    src/egaroucidplayer.cpp
     ${ENGINE_SOURCES}
     include/bitboard.h
     include/boardwidget.h
@@ -54,6 +53,8 @@ qt_add_executable(reversi WIN32
     include/checkboxstyle.h
     include/bluetoothlink.h
     include/bluetoothlobby.h
+    include/matchpanel.h
+    include/egaroucidplayer.h
     include/engine.h
     include/evaluation.h
     include/game.h
@@ -72,6 +73,12 @@ target_compile_definitions(reversi PRIVATE APP_VERSION="${PROJECT_VERSION}")
 # Aendert sich der Ordner data/ (neue Datei), konfiguriert CMake beim naechsten Build automatisch neu.
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/data)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/data)
+# Fenster-Icon (alle Plattformen) und Programmsymbol der EXE (Windows)
+qt_add_resources(reversi "app_icon" PREFIX "/" FILES resources/icon.png)
+if(WIN32)
+    target_sources(reversi PRIVATE resources/reversi.rc)
+endif()
+
 set(LEARNED_FILES "")
 foreach(learned reversi_eval.bin reversi_book.bin)
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/data/${learned})
@@ -87,8 +94,7 @@ endif()
 
 if(NOT ANDROID)
     # Training und Match gegen Egaroucid (nur Desktop): Daten, Programm und Ergebnisse liegen im Projektordner
-    target_sources(reversi PRIVATE src/trainer.cpp src/trainingpanel.cpp include/trainer.h include/trainingpanel.h
-        src/egaroucidplayer.cpp src/matchpanel.cpp include/egaroucidplayer.h include/matchpanel.h)
+    target_sources(reversi PRIVATE src/trainer.cpp src/trainingpanel.cpp include/trainer.h include/trainingpanel.h)
     target_compile_definitions(reversi PRIVATE REVERSI_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
@@ -120,6 +126,9 @@ set_target_properties(reversi PROPERTIES
     # Bibliotheken komprimiert in die APK packen: APK etwa halb so gross (~14 statt ~31 MB),
     # dafuer werden sie bei der Installation entpackt (etwas mehr Speicher auf dem Geraet).
     QT_ANDROID_LEGACY_PACKAGING TRUE
+    # App-Icon: android/res/mipmap-* (adaptiv ab Android 8), erzeugt mit tools/make_icon.py
+    QT_ANDROID_PACKAGE_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/android
+    QT_ANDROID_APP_ICON "@mipmap/ic_launcher"
 )
 # Das Spiel zeichnet alles selbst und laedt keine Bilder/Icons: diese Plugins nicht mitliefern.
 qt_import_plugins(reversi EXCLUDE_BY_TYPE imageformats iconengines)

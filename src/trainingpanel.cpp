@@ -5,6 +5,10 @@
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QComboBox>
+#include <QSettings>
+#include <algorithm>
+#include "patterneval.h"
 #include <QPushButton>
 #include <QThread>
 #include <filesystem>
@@ -28,7 +32,16 @@ TrainingPanel::TrainingPanel(const QString& root, const QString& output, const Q
 	f.setPointSizeF(f.pointSizeF() * 0.85);
 	status->setFont(f);
 	status->setStyleSheet(QStringLiteral("color: gray;"));
+	// Modell: klein (schnell, 2 Mio Stellungen je Phase) oder gross (16 Muster, 5 Mio je Phase, ~3 GB RAM)
+	modelBox = new QComboBox(this);
+	modelBox->addItem(QStringLiteral("klein"), pattern::SMALL_MODEL);
+	modelBox->addItem(QStringLiteral("gro\u00DF"), pattern::LARGE_MODEL);
+	modelBox->setToolTip(QStringLiteral("Modell der gelernten Bewertung:\nklein = 11 Muster, 2 Mio Stellungen je Phase (~1 GB RAM, wenige Minuten)\n"
+	                                    "gro\u00DF = 16 Muster, 5 Mio Stellungen je Phase (~3 GB RAM, deutlich l\u00E4nger)"));
+	modelBox->setCurrentIndex(std::max(0, modelBox->findData(QSettings().value("trainModel", pattern::SMALL_MODEL).toInt())));
+	connect(modelBox, &QComboBox::currentIndexChanged, this, [this]() { QSettings().setValue("trainModel", modelBox->currentData().toInt()); });
 	row->addWidget(button);
+	row->addWidget(modelBox);
 	row->addWidget(status, 1);
 	connect(button, &QPushButton::clicked, this, &TrainingPanel::toggle);
 
@@ -91,6 +104,9 @@ void TrainingPanel::start()
 	o.dataRoot = QDir::toNativeSeparators(dataRoot).toStdString();
 	o.outputPath = QDir::toNativeSeparators(outputPath).toStdString();
 	o.threads = std::max(1, QThread::idealThreadCount() - 1); // ein Kern bleibt fuer Oberflaeche und Spiel
+	o.model = modelBox->currentData().toInt();
+	o.positionsPerPhase = o.model == pattern::SMALL_MODEL ? 2000000 : 5000000;
+	modelBox->setEnabled(false);
 	o.stop = &stopFlag;
 	o.log = [this](const std::string& line) { writeLog(line); };
 	o.progress = [this](double fraction, const std::string& text) {
@@ -121,6 +137,7 @@ void TrainingPanel::onFinished(bool ok, const QString& message, double mae, doub
 		worker.join();
 	running = false;
 	button->setEnabled(true);
+	modelBox->setEnabled(true);
 	button->setText(QStringLiteral("Training starten"));
 	if (ok)
 	{

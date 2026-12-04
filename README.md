@@ -42,7 +42,7 @@ eingeschlossen sind, dreht diese um. Am Ende gewinnt, wer mehr Steine seiner Far
 | 7 Stark | 7 | 10 |
 | 8 Meister | 15 | 20 |
 | 9 Großmeister | so tief wie in 30 s möglich (Ziel 21) + ProbCut | 24 |
-| 10 Weltklasse | 23 + ProbCut, gelernte Bewertung, Eröffnungsbuch (bis Zug 9) | 25 |
+| 10 Weltklasse | 22 + ProbCut, gelernte Bewertung, Eröffnungsbuch (bis Zug 9) | 24 |
 
 ## Bauen
 
@@ -59,8 +59,11 @@ aktivieren. Mindestversion ist Android 9. Version und Android-Versionscode komme
 (Ordner `Egaroucid_*`, werden nicht eingecheckt – Weitergabe ist nicht erlaubt). In der Desktop-Version
 *Training starten* drücken: dauert wenige Minuten, Protokoll in `data/training.log`, Ergebnis `data/reversi_eval.bin`
 und das Eröffnungsbuch `data/reversi_book.bin` (die ersten 9 Züge, von Egaroucid durchgerechnet).
-Mit `-DREVERSI_EVAL_MODEL=2` gibt es ein größeres Modell (14 Muster + potentielle Mobilität): etwas genauer, aber
-langsamer und im Test nicht stärker – Standard bleibt Modell 1. Nach einem Wechsel neu trainieren.
+Neben dem Knopf wählst du das Modell: **klein** (11 Muster, 2 Mio. Stellungen je Phase, wenige Minuten) oder
+**groß** (16 Muster + potentielle Mobilität, 5 Mio. Stellungen je Phase inkl. Partien, ~3 GB RAM). Das Modell steht in der
+Gewichtsdatei. Die vorherigen Gewichte werden als `data/reversi_eval_prev.bin` aufgehoben und stehen im Match als
+Gegner **SpeedyPower (vorher)** bereit – so lässt sich jedes Training direkt gegen das vorige testen. Vergleichswert
+im Log: `fehler_sauber` (Fehler auf den bewerteten Stellungen).
 Die Datei wird beim nächsten Build eingebaut und kommt so auch aufs Handy. Ohne Datei spielt Stufe 10 wie Stufe 9.
 
 **PC gegen PC (Desktop):** unter *Gegner* **PC gegen PC (zuschauen)**: der PC (SpeedyPower) spielt mit der
@@ -85,7 +88,7 @@ include/  src/
   evaluation.*          klassische Stellungsbewertung
   patterneval.*         gelernte Muster-Bewertung, Gewichtsdatei
   openingbook.*         Eröffnungsbuch
-  trainer.*             Training aus den Egaroucid-Daten, ProbCut-Kalibrierung
+  trainer.*             Training aus den Egaroucid-Daten (Modell klein/groß), ProbCut-Kalibrierung
   trainingpanel.*       Knopf „Training starten/stoppen“ (Desktop)
   egaroucidplayer.*     Egaroucid als Gegner über GTP (Desktop)
   matchpanel.*          Match-Steuerung und Zwischenstand (Desktop)
@@ -101,7 +104,7 @@ tests/                  engine_test, benchmark
 
 ## Changelog
 
-- **1.2.0** – Neue Stufe 10 mit gelernter Bewertung (Egaroucid-Trainingsdaten), Tiefe 21; die bisherige Stufe 10 ist jetzt Stufe 9. Training per Knopf am Desktop mit eigenem Log. PC gegen PC zum Zuschauen (andere Stufe oder Egaroucid). Eröffnungsbuch für Stufe 10, genaues Endspiel ab 22 freien Feldern. Schnellere Suche: inkrementelle Musterbewertung, Zuggenerator mit AVX2, Umdrehen ohne Schleifen. Desktop-Build mit AVX2 (~12 % schneller).
+- **1.2.0** – Neue Stufe 10 mit gelernter Bewertung (Egaroucid-Trainingsdaten), Tiefe 21; die bisherige Stufe 10 ist jetzt Stufe 9. Training per Knopf am Desktop mit eigenem Log. PC gegen PC zum Zuschauen (andere Stufe oder Egaroucid). Eröffnungsbuch für Stufe 10, genaues Endspiel ab 22 freien Feldern. Schnellere Suche: inkrementelle Musterbewertung, Zuggenerator mit AVX2, Umdrehen ohne Schleifen. Großes Bewertungsmodell (16 Muster) wählbar, Vergleich gegen vorherige Gewichte. Desktop-Build mit AVX2 (~12 % schneller).
 
 - **1.0.9** – Eigene, gut sichtbare Checkboxen; neue Statuszeile mit Spielerfarben und Gewinnchance.
 - **1.0.8** – ProbCut und doppelt so schnelles Endspiel: Stufe 10 rechnet Tiefe 18, perfekt ab 24 Feldern; Dialog „Neues Spiel“ mit Startoptionen; nummerierte Zugserien.
